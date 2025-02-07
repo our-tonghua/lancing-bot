@@ -1,0 +1,236 @@
+# BidPilot settings. The easiest way to change them is the web interface:
+#   python -m bot ui   ->  Settings and Job sources
+# API keys, tokens and logins are NOT stored here: they're in the encrypted vault.
+
+settings_version: 2                    # (how BidPilot reads this file; leave it)
+
+anthropic:
+  match_model: claude-haiku-5-5        # fast, low-cost model: checks every project and client message
+  write_model: claude-sonnet-5-5       # stronger model: writes the proposals and replies you send
+  # Thinking effort: "off" (answers right away; Opus 5.5 and Fable always think, at their own default level),
+  # low, medium, high, xhigh or max. More thinking: slower, and more tokens. Keep the quotes around "off".
+  match_effort: "off"
+  write_effort: "off"
+
+# Your prompts: how Claude writes proposals ("bid") and replies to clients ("reply"). Empty: BidPilot's own, which
+# Settings, Prompts shows (easier to edit there). BidPilot always adds the rules it needs (facts only from your
+# profile, the client's instructions, the form, nothing outside Workana, no commitments, the scam check).
+prompts:
+  bid: ""
+  reply: ""
+
+# How Claude writes your proposals and replies (HumanizeAI.pro's API takes only the text, so Claude applies these)
+writing_style:
+  tone: standard               # standard | academic | simple | flowing | informal | formal
+  level: default               # default | easy | fairly_easy | fairly_difficult | very_difficult
+  length: auto                 # auto | shorter | longer
+  custom: false                # true: write like the samples below
+  samples: ""                  # 150 to 1,200 words of your own writing (easier in Settings, Writing style)
+
+profile_file: profile.md               # your resume, skills, rates, rules (edit it in the interface: Profile)
+
+# Telegram channel / group / bot chat that posts new Workana jobs.
+# Read with YOUR Telegram account (connect it in Job sources, or: python -m bot feed login).
+job_feed:
+  enabled: true
+  source: https://t.me/+aLgjHsvGQDo5ODVh   # invite link, public link, @name or chat id
+  check_seconds: 30                       # how often to look for new posts (15 or more)
+  catch_up_hours: 3                       # on start, also check posts from the last N hours
+  prescreen: true                         # Claude reads the post first; clear mismatches never open Workana
+  follow_link_domains: []                 # only if posts use short links that lead to Workana, e.g. [bit.ly]
+
+# Backup source: Workana search pages (set filters on workana.com, sort by newest, paste the URL).
+search_enabled: false
+search_urls: []
+
+filters:
+  min_score: 70                # 0-100 skill fit given by Claude: below it, a project is skipped
+  min_budget_usd: 50           # flag projects whose max budget is below this (when known)
+  max_existing_bids: 40        # flag crowded projects (when known)
+  languages: [en, es, pt]      # listing languages you answer in (others are skipped)
+  exclude_keywords: []         # e.g. ["wordpress theme", "logo design"] (skipped)
+  on_fail: hold                # a match below your safety level, or that a check flags (budget, bids, connects
+                               # plan): hold = write the proposal and hold it for you; skip = skip it
+  # Safety score: 100 minus these points for each red flag (by how serious Claude rates it) and for each client
+  # check the client fails (scam signs: see scam, below). A proposal goes out by itself only if the score is at
+  # least safety_level (0: every match; 100: only projects where nothing was found).
+  safety_level: 70
+  safety_points: {minor: 5, moderate: 15, serious: 35, client: 15}
+
+# dry-run : fill the form, show you the draft, never send. Start here.
+# approve : drafts wait in Review (and on Telegram, if set up) until you send them.
+# auto    : send matching proposals without asking, within max_bids_per_day.
+mode: dry-run
+
+limits:
+  max_bids_per_day: 10
+  max_new_projects_per_cycle: 15
+  min_delay_seconds: 90        # random pause between two submissions
+  max_delay_seconds: 300
+  poll_minutes: 20             # how often to check Workana messages (and searches, if on)
+  active_hours: [8, 23]        # local hours when the bot applies [start, end)
+
+notify:
+  telegram_chat_id: ""         # your chat id with YOUR alert bot (its token goes in the vault)
+  check_workana_inbox: true
+  inbox_url: https://www.workana.com/inbox
+
+# Replies to client messages on Workana.
+# off     : only notify you about new client messages
+# approve : draft each reply; you send it from Messages (web interface) or Telegram
+# auto    : reply by itself after a short random wait. Messages that need your decision
+#           (price, deadlines, contracts, calls, contact details, payments...) always wait for you.
+auto_reply:
+  mode: auto
+  my_languages: [pt, en]           # the languages you write in
+  reply_language: match            # match: reply in the client's language if it's one of yours | fixed: always main_language
+  main_language: en                # match: used for any other language | fixed: the only reply language
+  client_requests: mine            # a client asks for a language -> mine: switch only to your languages | any: always switch
+  humanize: true                   # reword with the humanizer (if set up); kept only if the language is unchanged
+  check_minutes: 5                 # how often to look for new client messages
+  delay_minutes: [2, 8]            # random wait before an automatic reply
+  max_per_conversation_per_day: 3  # stops endless back-and-forth, e.g. with an auto-responder
+  my_name: ""                      # your name as Workana shows it (helps tell your messages apart)
+  conversation_link_pattern: "/(?:inbox|messages)/(?!bid/)[^/?#]+"
+  send_with_enter: false           # press Enter if no Send button is found
+  type_like_person: true           # type each message into the chat a few letters at a time, not all at once
+  typing_wpm: 70                   # ...at this speed, in words a minute (about 40 is average, 70 quick)
+
+# ---------- winning more ----------
+# Skip clients that look risky. Only facts the page shows are used; missing facts never count against a client.
+client_check:
+  enabled: true
+  min_rating: 4.0                  # skip clients rated below this (0-5), when they have reviews
+  require_payment_verified: false  # skip clients whose payment method is shown as not verified
+  skip_new_clients: false          # skip clients with no reviews and no earlier projects
+  min_hire_rate: 0                 # skip clients who hire on fewer than N% of their projects (0 = off)
+
+# A second, low-cost Claude pass reads each proposal before it's sent. If it finds problems, Claude rewrites
+# once; if problems remain, the proposal waits in Review for you, even in auto mode.
+quality_check:
+  enabled: true
+  min_score: 75
+
+# Don't send near-copies of recent proposals (clients and sites notice).
+duplicate_check:
+  enabled: true
+  threshold: 0.5                   # share of 4-word phrases in common that counts as a near-copy
+  days: 30
+
+# Price suggestions for Claude (it still follows your profile's pricing rules and stays within budgets).
+pricing:
+  hourly_rate_usd: 0               # 0 = not set
+  min_project_usd: 0               # never offer less than this for a fixed-price project
+  strategy: auto                   # auto: learn from what got answers | competitive | balanced | premium
+
+portfolio:
+  include_links: false             # links in proposals can break Workana's contact rules; keep off unless sure
+
+learning:
+  use_examples: true               # show Claude your proposals that got answers, as style examples
+
+# ---------- Workana connects ----------
+# One proposal = one connect. Weekly connects renew every Monday (unused ones are lost); extra connects don't
+# come back and are used only after the weekly ones. BidPilot reads them from your Workana pages.
+connects:
+  enabled: true
+  read_from_workana: true
+  read_every_hours: 6
+  pages: [https://www.workana.com/dashboard, https://www.workana.com/jobs, https://www.workana.com/plans]
+  leftover_hours: 36               # in the last N hours before Monday, leftover weekly connects...
+  leftover_min_score: 55           # ...go to weaker matches with this score or more
+  max_bids_low_match: 15           # ...but only if the project has at most this many bids
+  extra_min_score: 85              # extra connects only for matches of this score or more
+  extra_per_week: 15               # and at most this many a week
+  extra_keep: 20                   # keep the last N extras for exceptional matches (92+)
+
+# Claude plans how to use them (about once a day): adjusts the scores above within your limits.
+autopilot:
+  enabled: true
+  floor_score: 50                  # never bid below this score, whatever the plan says
+  every_hours: 24
+
+scam:
+  likely: hold                     # hold | skip   (likely scams: hold = write the proposal and hold it)
+  possible: hold                   # hold | skip | allow
+  alert: true                      # Telegram alert with the reasons
+
+# ---------- saving time ----------
+# Other sites with a monthly number of proposals (Freelancer.com): spread them and keep a reserve.
+bid_budget:
+  enabled: false
+  monthly_bids: 0                  # how many proposals your plan gives you per month
+  renews_on_day: 1                 # day of the month they renew
+  reserve_percent: 20              # keep this share for great matches
+  reserve_min_score: 85            # score needed once you're in the reserve (or today's share is used)
+  platforms: [freelancer]
+
+digest:                            # a morning summary on your Telegram alert bot
+  enabled: true
+  time: "08:30"
+
+follow_ups:                        # one polite nudge when a conversation goes quiet after your message
+  mode: "off"                      # "off" | approve | auto  (keep the quotes around "off")
+  after_days: 3
+
+wins:                              # projects you were hired for
+  default_delivery_days: 14
+  remind_days_before: [3, 1]
+
+# ---------- staying safe ----------
+safety:
+  auto_pause: true                 # pause on a captcha or an account warning, and after repeated errors
+  max_errors_in_row: 5
+  no_reply_alert_after: 15         # alert when this many proposals in a row got no answer (0 = off)
+  pause_on_no_replies: false
+
+# ---------- other sites ----------
+platforms:
+  workana:
+    enabled: true
+  freelancer:                      # Freelancer.com through its official API; the access token goes in the vault
+    enabled: false
+    query: ""                      # search words, e.g. "python llm"
+    jobs: []                       # optional Freelancer skill ids
+    project_types: [fixed, hourly]
+    min_avg_price: 0
+    check_minutes: 10
+    max_per_check: 10
+    milestone_percentage: 100
+    api_base: https://www.freelancer.com/api
+  freelas99:                       # 99Freelas through the browser (experimental)
+    enabled: false
+    search_urls: []
+    check_minutes: 20
+
+# Optional: forward Workana emails (client messages, invites, awards) to Telegram.
+email:
+  enabled: false
+  imap_host: imap.gmail.com
+  username: ""
+  from_contains: workana       # the app password goes in the vault
+
+# Optional: reword Claude's text through a humanizer API before sending.
+# Copy the endpoint and field names from your humanizer account's API page.
+# If a rewrite loses a keyword the client asked for, a number or a link, the original is used.
+humanizer:
+  enabled: false
+  service: auto                # auto: a HumanizeAI.pro key (hai_...) needs nothing else | humanizeai_pro | custom
+  wait_seconds: 150            # how long to wait for HumanizeAI.pro's result
+  url: ""                      # custom service only: its endpoint
+  auth_header: Authorization   # some services use x-api-key
+  auth_prefix: "Bearer "       # set to "" when auth_header is x-api-key
+  text_field: text
+  extra_body: {}
+  output_path: output          # where the rewritten text is in the response, e.g. data.text
+  min_chars: 150
+
+browser:
+  headless: false              # false = you can watch the browser window
+  channel: ""                  # "chrome" or "msedge" to use an installed browser; empty = bundled Chromium
+  where: yours                 # yours = background tabs in your browser (through BidPilot Connector, using its
+                               # Workana login); own = a browser window of BidPilot's own
+
+ui:
+  port: 8787
+  open_browser: true
