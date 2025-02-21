@@ -298,3 +298,166 @@ class Store:
             return None
         rank = {None: 0, "": 0, "replied": 1, "hired": 2}
         if rank.get(p.get("outcome"), 0) >= rank[outcome]:
+            return None
+        fields = {"outcome": outcome, "outcome_at": datetime.now().isoformat(timespec="seconds")}
+        if not p.get("sent_at"):   # rows from before sent_at existed: keep their send time
+            fields["sent_at"] = p.get("updated_at")
+        self.update(p["id"], **fields)
+        return p["id"]
+
+    def followup_candidates(self, before_iso, limit=5):
+        """Conversations where you wrote last, the client has been quiet since before_iso, and no follow-up yet."""
+        return [dict(r) for r in self._q(
+            "SELECT * FROM conversations WHERE last_from='me' AND last_at <= ? AND followup_at IS NULL "
+            "AND COALESCE(scam,'') IN ('','none','low') ORDER BY last_at LIMIT ?", (before_iso, int(limit)))]
+
+    # ---------- connects ----------
+    def sent_from(self, pool, since_iso, platform="workana"):
+        """Proposals sent from one connects pool ('weekly' or 'extra') since a time."""
+        return self._q("SELECT COUNT(*) c FROM projects WHERE status='submitted' AND COALESCE(platform,'workana')=? "
+                       "AND COALESCE(pool,'weekly')=? AND COALESCE(sent_at, updated_at) > ?",
+                       (platform, pool, since_iso), one=True)["c"]
+
+    def score_flow(self, since_iso, platform="workana"):
+        """Projects checked since a time, by score band, and how many got a proposal: for the planner."""
+        bands = {"85+": [0, 0], "70-84": [0, 0], "55-69": [0, 0], "below 55": [0, 0]}
+        for r in self._q("SELECT score, status FROM projects WHERE created_at >= ? AND score IS NOT NULL AND "
+                         "COALESCE(platform,'workana')=? AND COALESCE(scam_risk,'') NOT IN ('medium','high')",
+                         (since_iso, platform)):
+            s = r["score"] or 0
+            b = "85+" if s >= 85 else "70-84" if s >= 70 else "55-69" if s >= 55 else "below 55"
+            bands[b][0] += 1
+            bands[b][1] += r["status"] == "submitted"
+        return {k: {"checked": v[0], "sent": v[1]} for k, v in bands.items()}
+
+    def outcomes_by(self, since_iso, platform="workana"):
+        """Answers and hires by score band and by competition (bids already there), for the planner."""
+        score, crowd = {}, {}
+        for r in self._q("SELECT score, outcome, evaluation FROM projects WHERE status='submitted' AND "
+                         "COALESCE(platform,'workana')=? AND COALESCE(sent_at, updated_at) >= ?", (platform, since_iso)):
+            s = r["score"] or 0
+            b = "85+" if s >= 85 else "70-84" if s >= 70 else "55-69" if s >= 55 else "below 55"
+            try:
+                bids = json.loads(r["evaluation"] or "{}").get("existing_bids")
+            except ValueError:
+                bids = None
+            c = "unknown" if bids is None else "0-5" if bids <= 5 else "6-15" if bids <= 15 else "16-30" if bids <= 30 else "over 30"
+            for d, key in ((score, b), (crowd, c)):
+                x = d.setdefault(key, {"sent": 0, "answered": 0, "hired": 0})
+                x["sent"] += 1
+                x["answered"] += r["outcome"] in ("replied", "hired")
+                x["hired"] += r["outcome"] == "hired"
+        return {"by_score": score, "by_bids_already": crowd}
+
+    def scams_between(self, start_iso, end_iso):
+        return self._q("SELECT COUNT(*) c FROM projects WHERE scam_risk IN ('medium','high') AND created_at >= ? "
+                       "AND created_at < ?", (start_iso, end_iso), one=True)["c"]
+
+    def sent_between(self, start_iso, end_iso):
+        """{platform: count} of proposals sent in a time window."""
+        out = {}
+        for r in self._q("SELECT COALESCE(platform,'workana') p, COUNT(*) c FROM projects WHERE status='submitted' "
+                         "AND COALESCE(sent_at, updated_at) >= ? AND COALESCE(sent_at, updated_at) < ? GROUP BY p",
+                         (start_iso, end_iso)):
+            out[r["p"]] = r["c"]
+        return out
+
+    def outcomes_between(self, start_iso, end_iso):
+        out = {"replied": 0, "hired": 0}
+        for r in self._q("SELECT outcome, COUNT(*) c FROM projects WHERE outcome_at >= ? AND outcome_at < ? "
+                         "GROUP BY outcome", (start_iso, end_iso)):
+            if r["outcome"] in out:
+                out[r["outcome"]] = r["c"]
+        return out
+
+    def no_reply_streak(self, before_iso):
+        """Workana proposals sent (before a time) since the last one that got a reply, with no reply."""
+        last = self._q("SELECT MAX(COALESCE(sent_at, updated_at)) t FROM projects WHERE outcome IN ('replied','hired')",
+                       one=True)["t"] or ""
+        return self._q("SELECT COUNT(*) c FROM projects WHERE status='submitted' AND COALESCE(platform,'workana')="
+                       "'workana' AND (outcome IS NULL OR outcome='') AND COALESCE(sent_at, updated_at) > ? AND "
+                       "COALESCE(sent_at, updated_at) <= ?", (last, before_iso), one=True)["c"]
+
+    def awaiting_awards(self, since_iso, platform="freelancer"):
+        return [dict(r) for r in self._q(
+            "SELECT id, slug, title, url, draft FROM projects WHERE status='submitted' AND platform=? AND "
+            "(outcome IS NULL OR outcome <> 'hired') AND COALESCE(sent_at, updated_at) >= ?", (platform, since_iso))]
+
+    def queued(self, since_iso):
+        return [dict(r) for r in self._q("SELECT * FROM projects WHERE status='queued' AND updated_at >= ? "
+                                         "ORDER BY id", (since_iso,))]
+
+    def conversation_for_slug(self, slug):
+        for r in self._q("SELECT url, slugs FROM conversations WHERE slugs LIKE ?", (f'%"{slug}"%',)):
+            return r["url"]
+        return None
+
+    # ---------- won projects ----------
+    def win_add(self, **f):
+        f.setdefault("status", "active")
+        f["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        for k in ("milestones", "checklist", "reminders"):
+            if k in f and not isinstance(f[k], str):
+                f[k] = json.dumps(f[k], ensure_ascii=False)
+        cols = ",".join(f)
+        return self._q(f"INSERT INTO wins ({cols}) VALUES ({','.join('?' * len(f))})", tuple(f.values()),
+                       commit=True).lastrowid
+
+    def win_update(self, wid, **f):
+        f["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        for k in ("milestones", "checklist", "reminders"):
+            if k in f and not isinstance(f[k], str):
+                f[k] = json.dumps(f[k], ensure_ascii=False)
+        cols = ", ".join(f"{k}=?" for k in f)
+        self._q(f"UPDATE wins SET {cols} WHERE id=?", (*f.values(), wid), commit=True)
+
+    def _win(self, row):
+        if not row:
+            return None
+        d = dict(row)
+        for k in ("milestones", "checklist", "reminders"):
+            try:
+                d[k] = json.loads(d.get(k) or "[]")
+            except ValueError:
+                d[k] = []
+        return d
+
+    def win_get(self, wid):
+        return self._win(self._q("SELECT * FROM wins WHERE id=?", (wid,), one=True))
+
+    def win_by_pid(self, pid):
+        return self._win(self._q("SELECT * FROM wins WHERE pid=?", (pid,), one=True))
+
+    def win_by_conv(self, url):
+        return self._win(self._q("SELECT * FROM wins WHERE conv_url=?", (url,), one=True))
+
+    def wins(self, status=None):
+        if status:
+            rows = self._q("SELECT * FROM wins WHERE status=? ORDER BY id DESC", (status,))
+        else:
+            rows = self._q("SELECT * FROM wins ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, id DESC")
+        return [self._win(r) for r in rows]
+
+    # ---------- portfolio ----------
+    def portfolio(self):
+        return [dict(r) for r in self._q("SELECT * FROM portfolio ORDER BY id")]
+
+    def portfolio_save(self, item_id, title, description, link, tags):
+        if item_id:
+            self._q("UPDATE portfolio SET title=?, description=?, link=?, tags=? WHERE id=?",
+                    (title, description, link, tags, int(item_id)), commit=True)
+            return int(item_id)
+        return self._q("INSERT INTO portfolio (title, description, link, tags, created_at) VALUES (?,?,?,?,?)",
+                       (title, description, link, tags, datetime.now().isoformat(timespec="seconds")),
+                       commit=True).lastrowid
+
+    def portfolio_delete(self, item_id):
+        self._q("DELETE FROM portfolio WHERE id=?", (int(item_id),), commit=True)
+
+    # ---------- small settings ----------
+    def kv_get(self, k, default=None):
+        row = self._q("SELECT v FROM kv WHERE k=?", (k,), one=True)
+        return row["v"] if row else default
+
+    def kv_set(self, k, v):
+        self._q("INSERT OR REPLACE INTO kv (k,v) VALUES (?,?)", (k, str(v)), commit=True)
