@@ -148,3 +148,153 @@ class Workana:
         """A warning sign on the open page, or None. If the page moves on while it's read, it's read again;
         `unreadable` is the answer when it can't be read at all."""
         for _ in range(3):
+            try:
+                return safety_check(self.page.evaluate(PAGE_SIGNALS_JS))
+            except Exception:
+                try:
+                    self.page.wait_for_timeout(700)
+                except Exception:
+                    break
+        return unreadable
+
+    def _settle(self):
+        try:
+            self.page.wait_for_load_state("networkidle", timeout=15000)
+        except Exception:
+            pass
+        pause(1.5, 3.5)
+
+    def goto(self, url):
+        self._ensure_window()
+        self.page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        watch = getattr(self.cfg, "safety", {}).get("auto_pause", True)
+        found = self.page_check() if watch else None
+        if not (found and found[0] == "captcha"):
+            self._settle()
+            found = self.page_check() if watch else None
+        if found and found[0] == "captcha":
+            # Cloudflare's check often passes by itself after a few seconds: it gets that chance before you're asked
+            end = time.time() + CHECK_CLEARS_IN
+            while found and found[0] == "captcha" and time.time() < end:
+                self.page.wait_for_timeout(1500)
+                found = self.page_check(unreadable=found)
+            if not found:
+                self._settle()
+                found = self.page_check()
+        if "/login" in self.page.url or "/signin" in self.page.url or "/entrar" in self.page.url:
+            raise NotLoggedIn(f"{self.site_name()} asked to log in. Log in again from the dashboard.")
+        if found:
+            raise AttentionNeeded(found[0], f"{self.site_name()} shows {found[1]}", self.page.url)
+
+    def text(self, limit=15000):
+        t = self.page.evaluate("() => (document.querySelector('main') || document.body).innerText")
+        return re.sub(r"\n{3,}", "\n\n", t or "")[:limit]
+
+    def body_text(self, limit=60000):
+        """All visible text on the page, side panels included (where account widgets live)."""
+        t = self.page.evaluate("() => document.body ? document.body.innerText : ''")
+        return re.sub(r"\n{3,}", "\n\n", t or "")[:limit]
+
+    def profile_links(self):
+        """Links to Workana freelancer profiles on this page, most frequent first."""
+        return self.page.evaluate(PROFILE_LINKS_JS) or []
+
+    def outside_links(self):
+        """Links on this page that leave Workana."""
+        return self.page.evaluate(OUTSIDE_LINKS_JS) or []
+
+    def screenshot(self, name):
+        """A picture for your alerts. None if it can't be taken (e.g. the window was just closed):
+        a missing picture never fails a proposal."""
+        path = self.shots / f"{name}.png"
+        try:
+            if self.page.is_closed() or self._crashed:
+                return None
+            self.page.screenshot(path=str(path), full_page=True)
+            return str(path)
+        except Exception as e:
+            log.warning("No screenshot (%s): %s", name, str(e).splitlines()[0][:160])
+            return None
+
+    # ---------- pages ----------
+    def login(self, site=WORKANA):
+        self.page.goto(site.login_url)
+        input(f"\nLog in to {site.name} in the browser window (including any 2FA). Then press Enter here... ")
+        print("Logged in.")
+
+    def list_projects(self, search_url, site=WORKANA):
+        """Returns [(slug, absolute_url)] in page order."""
+        self.goto(search_url)
+        hrefs = self.page.eval_on_selector_all("a[href]", "els => els.map(e => e.getAttribute('href'))")
+        out, seen = [], set()
+        for h in hrefs:
+            j = path_matches(site, h or "", self.page.url)
+            if j and j[0] not in seen:
+                seen.add(j[0])
+                out.append(j)
+        return out
+
+    def read_project(self, url, site=WORKANA):
+        """Returns (page_text, bid_url or None)."""
+        self.goto(url)
+        bid = None
+        for h in self.page.eval_on_selector_all("a[href]", "els => els.map(e => e.getAttribute('href'))"):
+            if h and site.bid_link_hint and site.bid_link_hint in h:
+                bid = urljoin(self.page.url, h)
+                break
+        if not bid:
+            for a in self.page.query_selector_all("a, button"):
+                try:
+                    label = (a.inner_text() or "").strip().lower()
+                except Exception:
+                    continue
+                if any(w in label for w in site.bid_words):
+                    href = a.get_attribute("href")
+                    bid = urljoin(self.page.url, href) if href and not href.startswith("#") else "click:" + url
+                    break
+        return self.text(), bid
+
+    def open_form(self, bid_url, site=WORKANA):
+        if bid_url.startswith("click:"):
+            self.goto(bid_url[6:])
+            for a in self.page.query_selector_all("a, button"):
+                label = (a.inner_text() or "").strip().lower()
+                if any(w in label for w in site.bid_words):
+                    a.click()
+                    break
+            pause(2, 4)
+        else:
+            self.goto(bid_url)
+        form = self.page.evaluate(COLLECT_FIELDS_JS)
+        if not any(f["kind"] in ("textarea", "richtext") for f in form["fields"]):
+            raise RuntimeError("No proposal text box found on the bid page "
+                               "(project closed, no bids left, or Workana changed the page).")
+        return form
+
+    def fill(self, form, values):
+        self._need_window()
+        kinds = {f["idx"]: f["kind"] for f in form["fields"]}
+        for item in values:
+            idx, value = item["idx"], str(item["value"])
+            kind = kinds.get(idx)
+            if kind in (None, "button"):
+                continue
+            el = self.page.locator(f'[data-wbot-idx="{idx}"]')
+            try:
+                el.scroll_into_view_if_needed(timeout=5000)
+                if kind == "select":
+                    try:
+                        el.select_option(value=value)
+                    except Exception:
+                        el.select_option(label=value)
+                elif kind in ("checkbox", "radio"):
+                    want = value.lower() in ("true", "1", "yes")
+                    if want != el.is_checked():
+                        el.check(force=True) if want else el.uncheck(force=True)
+                elif kind == "richtext":
+                    el.click()
+                    self.page.keyboard.press("Control+A")
+                    self.page.keyboard.insert_text(value)
+                else:
+                    el.fill(value)
+            except Exception as e:
