@@ -298,3 +298,173 @@ class Workana:
                 else:
                     el.fill(value)
             except Exception as e:
+                if self.state() != "ok":
+                    raise WindowClosed("BidPilot's browser window was closed while it filled in the form.") from e
+                raise RuntimeError(f"Could not fill field {idx} ({kind}): {e}")
+            pause(0.4, 1.2)
+
+    def submit(self, form, submit_idx=None):
+        """Clicks the send button. Returns (ok, message). Raises WindowClosed if the window is gone
+        before the click (nothing was sent, so it's safe to try again)."""
+        self._need_window()
+        buttons = [f for f in form["fields"] if f["kind"] == "button"]
+        target = next((b for b in buttons if b["idx"] == submit_idx), None)
+        if not target:
+            words = ["send", "enviar", "submit", "place bid", "postular", "publicar", "proposal", "propuesta",
+                     "proposta"]
+            target = next((b for b in reversed(buttons) if any(w in b["label"].lower() for w in words)), None)
+        if not target:
+            return False, "Could not identify the send button."
+        before = self.page.url
+        self.page.locator(f'[data-wbot-idx="{target["idx"]}"]').click()
+        try:
+            self.page.wait_for_load_state("networkidle", timeout=20000)
+        except Exception:
+            pass
+        pause(2, 4)
+        if self.state() != "ok":
+            return False, ("BidPilot's browser window was closed right after it clicked Send, so it couldn't check that "
+                           "the proposal went out. Look at the project on Workana before sending it again.")
+        still_there = self.page.locator("[data-wbot-idx]").count() > 0 and self.page.url == before
+        if still_there:
+            errs = self.page.evaluate(
+                "() => [...document.querySelectorAll('.error, .has-error, .alert-danger, [role=alert], "
+                ".invalid-feedback')].map(e => e.innerText.trim()).filter(Boolean).join(' | ')")
+            return False, "Form is still on screen after clicking send. " + (errs or "No error message found.")
+        return True, f"Sent (now at {self.page.url})"
+
+    def inbox_text(self, url):
+        self.goto(url)
+        return self.text(6000)
+
+    # ---------- client conversations ----------
+    def list_conversations(self, inbox_url, pattern):
+        """[{url, preview}] for the conversations listed in the Workana inbox."""
+        self.goto(inbox_url)
+        return self.page.evaluate(LIST_CONVERSATIONS_JS, pattern)
+
+    def read_thread(self, url, limit=9000):
+        """(text, project slugs linked on the page). The newest messages are at the end, so keep the end."""
+        self.goto(url)
+        t = self.text(200000)
+        hrefs = self.page.eval_on_selector_all("a[href]", "els => els.map(e => e.getAttribute('href'))")
+        slugs = []
+        for h in hrefs:
+            m = JOB_RE.search(h or "")
+            if m and "/jobs" not in (h or "").split("?")[0] and m.group(1) not in slugs:
+                slugs.append(m.group(1))
+        return t[-limit:], slugs
+
+    def fill_message(self, text):
+        """Type the reply into the conversation's message box (without sending). Returns box info."""
+        self._need_window()
+        try:
+            info = self.page.evaluate(MESSAGE_BOX_JS)
+            if not info.get("box"):
+                raise RuntimeError("No message box found in this conversation (Workana may have changed the page).")
+            box = self.page.locator('[data-wbot-reply="box"]')
+            box.scroll_into_view_if_needed(timeout=5000)
+            if info["kind"] == "textarea":
+                box.fill(text)
+            else:
+                box.click()
+                self.page.keyboard.press("Control+A")
+                self.page.keyboard.insert_text(text)
+        except Exception as e:
+            if self.state() != "ok":
+                raise WindowClosed("BidPilot's browser window was closed while it typed the reply.") from e
+            raise
+        pause(0.8, 2.0)
+        return info
+
+    def type_message(self, text, keys):
+        """Types the reply into the box a few characters at a time, at the pace of `keys` ([[chunk, wait_ms]]).
+        Returns the box info, or None if the box doesn't hold the whole reply afterwards (then it's pasted)."""
+        self._need_window()
+        start = self.page.url
+        try:
+            info = self.page.evaluate(TYPE_START_JS)
+            if not info.get("box"):
+                raise RuntimeError("No message box found in this conversation (Workana may have changed the page).")
+            self.page.locator('[data-wbot-reply="box"]').scroll_into_view_if_needed(timeout=5000)
+            for chunk, wait in keys:
+                if wait:
+                    time.sleep(min(wait, 5000) / 1000)
+                if not self.page.evaluate(TYPE_MORE_JS, chunk):
+                    return None
+            box = self.page.locator('[data-wbot-reply="box"]')
+            typed = box.input_value() if info.get("kind") == "textarea" else box.inner_text()
+        except Exception as e:
+            if self.state() != "ok":
+                raise WindowClosed("BidPilot's browser window was closed while it typed the reply.") from e
+            if not same_page(self.page.url, start):
+                return None                     # the page changed under it (send_message stops there)
+            raise
+        if not same_words(typed, text):
+            return None
+        pause(0.6, 1.4)
+        return info
+
+    def send_message(self, text, send_with_enter=False, keys=None, expect=None):
+        """Type and send a reply in the open conversation (like a person, at the pace of `keys`, if given).
+        expect: the conversation's address when BidPilot read it; the message is only sent there.
+        Returns (ok, message)."""
+        start = expect or self.page.url
+        if not same_page(self.page.url, start):
+            return False, CHANGED
+        info = self.type_message(text, keys) if keys else None
+        if info is None:
+            if keys and not same_page(self.page.url, start):
+                return False, CHANGED       # never put the message into another page
+            info = self.fill_message(text)
+        if not same_page(self.page.url, start):
+            return False, CHANGED           # ...nor send it there
+        before = self.page.url
+        if info.get("send"):
+            self.page.locator('[data-wbot-reply="send"]').click()
+        elif send_with_enter:
+            self.page.locator('[data-wbot-reply="box"]').press("Enter")
+        else:
+            return False, ("Couldn't find the Send button. If Enter sends messages on Workana, turn on "
+                           "“Press Enter to send” in Settings, Replies to clients.")
+        try:
+            self.page.wait_for_load_state("networkidle", timeout=15000)
+        except Exception:
+            pass
+        pause(2, 3.5)
+        snippet = re.sub(r"\s+", " ", text)[:40].lower()
+        page_text = re.sub(r"\s+", " ", self.text(200000)).lower()
+        box = self.page.locator('[data-wbot-reply="box"]')
+        cleared = False
+        try:
+            if box.count():
+                v = box.input_value() if info["kind"] == "textarea" else box.inner_text()
+                cleared = not v.strip()
+            else:
+                cleared = True  # the form was replaced or the page changed
+        except Exception:
+            cleared = True
+        if cleared or snippet in page_text or self.page.url != before:
+            return True, "Sent"
+        return False, "The message is still in the box after clicking Send; Workana may have refused it."
+
+
+def migrate_old_profile(channel=None):
+    """Earlier versions kept the Workana login in an unencrypted .browser-profile folder.
+    Read its cookies (so you don't have to log in again), then delete the folder."""
+    old = DATA / ".browser-profile"
+    if not old.exists():
+        return None
+    import shutil
+    state = None
+    print("Moving your Workana login from the old unencrypted .browser-profile folder into the vault...")
+    try:
+        with sync_playwright() as p:
+            ctx = p.chromium.launch_persistent_context(str(old), headless=True, channel=channel)
+            state = ctx.storage_state()
+            ctx.close()
+    except Exception as e:
+        print(f"Couldn't read it ({e}). You'll need to run `python -m bot login` again.")
+    shutil.rmtree(old, ignore_errors=True)
+    print("Old folder deleted.")
+    return state if state and state.get("cookies") else None
