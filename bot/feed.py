@@ -148,3 +148,153 @@ def job_links(urls, follow_domains=()):
     for u in urls:
         j = _project_link(u, domains)
         if j:
+            if j["slug"] not in [x["slug"] for x in jobs]:
+                jobs.append(j)
+        else:
+            others.append(u)
+    return jobs, others
+
+
+def _title(entity):
+    return (getattr(entity, "title", None) or " ".join(
+        x for x in (getattr(entity, "first_name", None), getattr(entity, "last_name", None)) if x)
+            or getattr(entity, "username", None) or "chat")
+
+
+def _kind(entity):
+    name = type(entity).__name__
+    if name == "Channel":
+        return "group" if getattr(entity, "megagroup", False) else "channel"
+    if name in ("Chat", "ChatForbidden"):
+        return "group"
+    if name == "User":
+        return "bot" if getattr(entity, "bot", False) else "person"
+    return name.lower()
+
+
+def _mask_phone(phone):
+    p = re.sub(r"\D", "", phone or "")
+    return f"+{p[:2]}•••{p[-3:]}" if len(p) > 5 else ""
+
+
+FRIENDLY = {
+    "PhoneNumberInvalidError": "That phone number isn't valid. Use international format, e.g. +37360000000.",
+    "PhoneNumberBannedError": "Telegram says this phone number is banned.",
+    "PhoneCodeInvalidError": "Wrong code. Check the code Telegram sent you and try again.",
+    "PhoneCodeExpiredError": "That code expired. Start the login again to get a new one.",
+    "PasswordHashInvalidError": "Wrong Telegram password (your Telegram two-step verification password).",
+    "ApiIdInvalidError": "Telegram rejected the API ID / API hash. Copy them again from my.telegram.org.",
+    "InviteHashExpiredError": "That invite link has expired. Ask for a new one.",
+    "InviteHashInvalidError": "That invite link isn't valid.",
+    "UsernameNotOccupiedError": "No Telegram chat has that name.",
+    "UsernameInvalidError": "No Telegram chat has that name.",
+    "ChannelPrivateError": "That channel is private and your account isn't in it.",
+}
+
+
+def friendly(e):
+    name = type(e).__name__
+    if name == "FloodWaitError":
+        return f"Telegram asks to wait {getattr(e, 'seconds', '?')} seconds before trying again."
+    if isinstance(e, (FeedError, ValueError)):
+        return str(e)
+    return FRIENDLY.get(name, f"{name}: {e}")
+
+
+# ---------------- service ----------------
+class FeedService:
+    def __init__(self, vault, store, get_settings, on_job, on_event=None):
+        self.vault = vault
+        self.store = store
+        self.get_settings = get_settings      # returns the current job_feed settings dict
+        self.on_job = on_job                  # called with {"slug","url","text","posted","source"}
+        self.on_event = on_event or (lambda level, text: None)
+        self.client = None
+        self.entity = None
+        self.entity_source = None
+        self.task = None
+        self.pending = {}
+        self._lock = threading.Lock()
+        self.status = {"state": "off", "title": "", "kind": "", "error": "", "account": "",
+                       "last_check": "", "last_job": "", "jobs_found": 0, "messages_seen": 0}
+        self.loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._run_loop, name="telegram-feed", daemon=True)
+        self._thread.start()
+
+    # ----- thread plumbing -----
+    def _run_loop(self):
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
+
+    def call(self, coro, timeout=120):
+        """Run a coroutine on the feed's own event loop from any thread."""
+        try:
+            return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
+        except Exception as e:
+            raise FeedError(friendly(e)) from e
+
+    def snapshot(self):
+        with self._lock:
+            return dict(self.status)
+
+    def _set(self, **kw):
+        with self._lock:
+            self.status.update(kw)
+
+    # ----- client -----
+    def _creds(self):
+        s = self.vault.secrets
+        api_id = str(s.get("telegram_api_id", "")).strip()
+        api_hash = str(s.get("telegram_api_hash", "")).strip()
+        if not (api_id.isdigit() and api_hash):
+            raise FeedError("Add your Telegram API ID and API hash first (free, from my.telegram.org).")
+        return int(api_id), api_hash
+
+    async def _client(self, new_session=False):
+        if self.client is not None and not new_session:
+            if not self.client.is_connected():
+                await self.client.connect()
+            return self.client
+        if self.client is not None:
+            await self.client.disconnect()
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+        api_id, api_hash = self._creds()
+        session = "" if new_session else (self.vault.get_private("telegram_session") or "")
+        self.client = TelegramClient(StringSession(session), api_id, api_hash, device_model="BidPilot",
+                                     system_version=platform.system() or "PC", app_version="1.0",
+                                     receive_updates=False)
+        await self.client.connect()
+        return self.client
+
+    async def _authorized_client(self):
+        if not self.vault.get_private("telegram_session"):
+            raise FeedError("Log in to Telegram first.")
+        c = await self._client()
+        if not await c.is_user_authorized():
+            raise FeedError("Log in to Telegram first.")
+        return c
+
+    async def _resolve(self, source):
+        from telethon import functions
+        kind, val = parse_source(source)
+        c = await self._authorized_client()
+        if kind == "invite":
+            res = await c(functions.messages.CheckChatInviteRequest(hash=val))
+            if type(res).__name__ in ("ChatInviteAlready", "ChatInvitePeek"):
+                return res.chat
+            raise FeedError(f"Your Telegram account isn't a member of “{getattr(res, 'title', 'this chat')}”. "
+                            "Open the link in Telegram and join it first.")
+        if kind == "id":
+            try:
+                return await c.get_entity(val)
+            except ValueError:
+                await c.get_dialogs(limit=300)
+                return await c.get_entity(val)
+        return await c.get_entity(val)
+
+    # ----- login (phone -> code -> optional Telegram password) -----
+    async def _login_start(self, phone):
+        phone = re.sub(r"[^\d+]", "", phone or "")
+        if not re.fullmatch(r"\+?\d{7,15}", phone):
+            raise FeedError("Enter your phone number in international format, e.g. +37360000000.")
