@@ -298,3 +298,187 @@ class FeedService:
         phone = re.sub(r"[^\d+]", "", phone or "")
         if not re.fullmatch(r"\+?\d{7,15}", phone):
             raise FeedError("Enter your phone number in international format, e.g. +37360000000.")
+        c = await self._client(new_session=True)
+        sent = await c.send_code_request(phone)
+        self.pending = {"phone": phone, "hash": sent.phone_code_hash}
+        return "code_sent"
+
+    async def _login_code(self, code):
+        from telethon import errors
+        if not self.pending:
+            raise FeedError("Start the Telegram login again.")
+        try:
+            await self.client.sign_in(phone=self.pending["phone"], code=re.sub(r"\D", "", code or ""),
+                                      phone_code_hash=self.pending["hash"])
+        except errors.SessionPasswordNeededError:
+            return "password_needed"
+        return await self._login_finish()
+
+    async def _login_password(self, password):
+        await self.client.sign_in(password=password)
+        return await self._login_finish()
+
+    async def _login_finish(self):
+        me = await self.client.get_me()
+        self.vault.set_private("telegram_session", self.client.session.save())
+        self.pending = {}
+        self._set(account=f"{_title(me)} {_mask_phone(getattr(me, 'phone', ''))}".strip(), error="")
+        self.on_event("info", f"Telegram connected as {_title(me)}")
+        self._restart_now()
+        return "done"
+
+    async def _logout(self):
+        try:
+            c = await self._authorized_client()
+            await c.log_out()
+        except Exception:
+            pass
+        self.vault.set_private("telegram_session", None)
+        self.client = None
+        self.entity = None
+        self._set(state="not-logged-in", account="", title="", error="")
+        if self.task:
+            self.task.cancel()
+
+    # ----- reading the feed -----
+    async def _poll_once(self, st):
+        c = await self._authorized_client()
+        if not self.status.get("account"):
+            me = await c.get_me()
+            self._set(account=f"{_title(me)} {_mask_phone(getattr(me, 'phone', ''))}".strip())
+        if self.entity is None or self.entity_source != st["source"]:
+            self._set(state="connecting", error="")
+            self.entity = await self._resolve(st["source"])
+            self.entity_source = st["source"]
+            self._set(title=_title(self.entity), kind=_kind(self.entity))
+        key = f"feed_last_id:{type(self.entity).__name__}:{self.entity.id}"
+        last = int(self.store.kv_get(key, "0") or 0)
+        msgs = await c.get_messages(self.entity, limit=50 if last == 0 else 100, min_id=last)
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=float(st.get("catch_up_hours", 3) or 0))
+        new_last = last
+        for m in sorted(msgs, key=lambda m: m.id):
+            new_last = max(new_last, m.id)
+            if m.date and m.date < cutoff:
+                continue  # old post: other freelancers have already bid
+            await self._handle(m, st)
+        if new_last != last:
+            self.store.kv_set(key, new_last)
+        self._set(state="listening", error="", last_check=datetime.now().isoformat(timespec="seconds"))
+
+    async def _handle(self, m, st):
+        text = m.message or ""
+        try:
+            data = m.to_dict()
+        except Exception:
+            data = None
+        urls = links_in(text, data)
+        jobs, _ = await self.loop.run_in_executor(None, job_links, urls, st.get("follow_link_domains") or [])
+        with self._lock:
+            self.status["messages_seen"] += 1
+        for j in jobs:
+            with self._lock:
+                self.status["jobs_found"] += 1
+                self.status["last_job"] = datetime.now().isoformat(timespec="seconds")
+            self.on_job({**j, "text": text[:4000], "source": "telegram", "posted": m.date.isoformat() if m.date else ""})
+
+    async def _loop(self):
+        backoff = 5
+        while True:
+            st = self.get_settings()
+            if not st.get("enabled") or not st.get("source"):
+                self._set(state="off")
+                return
+            try:
+                self._creds()
+                if not self.vault.get_private("telegram_session"):
+                    self._set(state="not-logged-in", error="Log in to Telegram to read the job feed.")
+                    return
+                await self._poll_once(st)
+                backoff = 5
+                await asyncio.sleep(max(15, int(st.get("check_seconds", 30) or 30)))
+            except asyncio.CancelledError:
+                raise
+            except FeedError as e:
+                state = "needs-credentials" if "API ID" in str(e) else (
+                    "not-logged-in" if "Log in" in str(e) else "error")
+                self._set(state=state, error=str(e))
+                return
+            except Exception as e:
+                name = type(e).__name__
+                if name in ("AuthKeyUnregisteredError", "SessionRevokedError", "SessionExpiredError",
+                            "AuthKeyDuplicatedError", "UserDeactivatedError", "UserDeactivatedBanError"):
+                    self.vault.set_private("telegram_session", None)
+                    self.client = None
+                    self._set(state="not-logged-in", account="", error="Your Telegram login ended. Log in again.")
+                    self.on_event("error", "Telegram login ended; the job feed stopped. Log in again.")
+                    return
+                if name == "FloodWaitError":
+                    wait = int(getattr(e, "seconds", 60)) + 5
+                    self._set(state="waiting", error=f"Telegram asked to wait {wait} s.")
+                    await asyncio.sleep(wait)
+                    continue
+                if isinstance(e, (ValueError,)) or name in FRIENDLY:
+                    self._set(state="error", error=friendly(e))
+                    self.on_event("error", f"Job feed: {friendly(e)}")
+                    return
+                log.warning("Job feed error: %s", friendly(e))
+                self._set(state="reconnecting", error=friendly(e))
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 300)
+
+    def _restart_now(self):
+        if self.task and not self.task.done():
+            self.task.cancel()
+        self.entity = None
+        self.task = self.loop.create_task(self._loop())
+
+    # ----- public API (call from any thread) -----
+    def restart(self):
+        """Start (or restart after a settings change) reading the feed."""
+        self.loop.call_soon_threadsafe(self._restart_now)
+
+    def poll_now(self):
+        st = self.get_settings()
+        if st.get("enabled") and st.get("source"):
+            self.call(self._poll_once(st))
+
+    def login_start(self, phone):
+        return self.call(self._login_start(phone))
+
+    def login_code(self, code):
+        return self.call(self._login_code(code))
+
+    def login_password(self, password):
+        return self.call(self._login_password(password))
+
+    def logout(self):
+        return self.call(self._logout())
+
+    def test(self, source, follow_domains=()):
+        async def _t():
+            c = await self._authorized_client()
+            ent = await self._resolve(source)
+            out = []
+            for m in await c.get_messages(ent, limit=5):
+                try:
+                    data = m.to_dict()
+                except Exception:
+                    data = None
+                urls = links_in(m.message or "", data)
+                jobs, others = await self.loop.run_in_executor(None, job_links, urls, follow_domains)
+                out.append({"date": m.date.isoformat() if m.date else "", "text": (m.message or "")[:400],
+                            "jobs": [j["url"] for j in jobs], "other_links": others[:5]})
+            return {"title": _title(ent), "kind": _kind(ent), "messages": out}
+        return self.call(_t())
+
+    def shutdown(self):
+        async def _s():
+            if self.task:
+                self.task.cancel()
+            if self.client:
+                await self.client.disconnect()
+        try:
+            self.call(_s(), timeout=10)
+        except Exception:
+            pass
+        self.loop.call_soon_threadsafe(self.loop.stop)
