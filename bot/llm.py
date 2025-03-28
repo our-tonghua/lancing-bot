@@ -98,3 +98,103 @@ RED_FLAG_GUIDE = """Red flags: problems with a project that aren't scam signs (t
   lists among projects the freelancer doesn't want; a budget that's a small fraction of the work (a full app for
   50 USD); an abusive or threatening tone.
 - moderate: a vague scope with no clear deliverable; a budget well below what the work is worth; a deadline that's
+  hard to meet; scope that will clearly grow ("and more features later"); many requirements with no details.
+- minor: small things: a tight but doable deadline, a budget a bit low, details missing that you can simply ask
+  about, "urgent".
+List each problem once, at the level that fits. No problems: an empty list."""
+
+
+def red_flags_of(ev):
+    """Claude's red flags as (what, severity). An older evaluation's plain text counts as moderate."""
+    out = []
+    for f in (ev or {}).get("red_flags") or []:
+        if isinstance(f, dict):
+            text, sev = str(f.get("flag") or "").strip(), f.get("severity")
+        else:
+            text, sev = str(f).strip(), None
+        if text:
+            out.append((text, sev if sev in SEVERITIES else "moderate"))
+    return out
+
+
+CATEGORIES = ["AI & LLM", "Web development", "Mobile apps", "Backend & APIs", "Data & scraping",
+              "Automation & bots", "DevOps & cloud", "Design", "Writing & translation", "Other"]
+
+EVAL_TOOL = {
+    "name": "record_evaluation",
+    "description": "Record how well this project fits the freelancer, and the facts shown about it and its client.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "language": {"type": "string", "description": "Listing language as ISO code: en, es, pt, ..."},
+            "category": {"type": "string", "enum": CATEGORIES},
+            "is_open": {"type": "boolean",
+                        "description": "False if the project is closed, awarded, or the user already applied."},
+            "budget_text": {"type": "string", "description": "Budget exactly as shown, or empty."},
+            "budget_type": {"type": "string", "enum": ["fixed", "hourly", "unknown"]},
+            "budget_min_usd": {"type": "number", "description": "Lower end of the budget in USD (per hour if hourly). "
+                                                                "Omit if unknown."},
+            "budget_max_usd": {"type": "number", "description": "Upper end of the budget in USD (per hour if hourly). "
+                                                                "Omit if unknown or open-ended."},
+            "existing_bids": {"type": "integer", "description": "Number of proposals already sent. Omit if unknown."},
+            "posted_minutes_ago": {"type": "integer",
+                                   "description": "How long ago the project was published, in minutes, if shown."},
+            "estimated_hours": {"type": "number",
+                                "description": "Your estimate of the hours this work takes someone with the "
+                                               "freelancer's skills. Omit if impossible to tell."},
+            "client": {
+                "type": "object",
+                "description": "What the page shows about the client. Omit any field that isn't shown.",
+                "properties": {
+                    "name": {"type": "string"},
+                    "country": {"type": "string"},
+                    "rating": {"type": "number", "description": "Average rating, on a 0-5 scale."},
+                    "reviews": {"type": "integer", "description": "Number of reviews/ratings received."},
+                    "payment_verified": {"type": "boolean"},
+                    "projects_posted": {"type": "integer"},
+                    "hire_rate": {"type": "number", "description": "Percent of their projects that hired someone."},
+                    "member_since": {"type": "string"},
+                },
+            },
+            "score": {"type": "integer", "minimum": 0, "maximum": 100,
+                      "description": "How well the freelancer's real skills fit the work (100 = perfect)."},
+            "reasons": {"type": "string", "description": "One or two sentences."},
+            "red_flags": {"type": "array",
+                          "items": {"type": "object", "properties": {
+                              "flag": {"type": "string", "description": "The problem in a few plain words, in English."},
+                              "severity": {"type": "string", "enum": list(SEVERITIES),
+                                           "description": "How serious it is, by the red flags guide."}},
+                              "required": ["flag", "severity"]},
+                          "description": "Problems that aren't scams (scope far beyond the budget, unpaid work, work "
+                                         "the freelancer doesn't want...), each rated by the red flags guide. Empty "
+                                         "if none."},
+            "scam_risk": {"type": "string", "enum": ["none", "low", "medium", "high"],
+                          "description": "How likely the post is a scam, by the scam check."},
+            "scam_signals": {"type": "array", "items": {"type": "string"},
+                             "description": "Short plain reasons for the scam risk, in English. Empty if none."},
+        },
+        "required": ["title", "language", "is_open", "score", "reasons", "red_flags", "scam_risk", "scam_signals"],
+    },
+}
+
+FILL_TOOL = {
+    "name": "fill_bid_form",
+    "description": "Provide values for the fields of the proposal form.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "values": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "idx": {"type": "integer", "description": "Field idx from the field list."},
+                        "value": {"type": "string",
+                                  "description": "Text/number as a string. For select: the option value. "
+                                                 "For checkbox/radio: 'true' or 'false'."},
+                    },
+                    "required": ["idx", "value"],
+                },
+            },
+            "proposal_text": {"type": "string", "description": "The main proposal message, for the notification."},
