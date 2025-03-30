@@ -198,3 +198,103 @@ FILL_TOOL = {
                 },
             },
             "proposal_text": {"type": "string", "description": "The main proposal message, for the notification."},
+            "free_text_idx": {"type": "array", "items": {"type": "integer"},
+                              "description": "idx of the fields holding free prose written by you (the proposal "
+                                             "message and answers to the client's questions). Not amounts, "
+                                             "days, URLs or selects."},
+            "must_keep": {"type": "array", "items": {"type": "string"},
+                          "description": "Exact strings that must survive any later rewording: keywords or "
+                                         "phrases the client asked to include, URLs, prices, technology names."},
+            "price_usd": {"type": "number", "description": "The price you offered, converted to USD "
+                                                          "(per hour if hourly)."},
+            "delivery_days": {"type": "integer", "description": "Delivery time you offered, in days."},
+            "bids_left": {"type": "integer",
+                          "description": "How many proposals/bids/connects the freelancer has left, if the form "
+                                         "page shows it. Omit if not shown."},
+            "portfolio_used": {"type": "array", "items": {"type": "integer"},
+                               "description": "ids of the portfolio items you mentioned (0, 1 or 2)."},
+            "submit_idx": {"type": "integer",
+                           "description": "idx of the button that sends the proposal (kind 'button')."},
+            "notes": {"type": "string",
+                      "description": "Anything the freelancer should know, e.g. fields left empty and why."},
+        },
+        "required": ["values", "proposal_text", "free_text_idx", "must_keep", "notes"],
+    },
+}
+
+INBOX_TOOL = {
+    "name": "report_new_messages",
+    "description": "List messages that appear in the NEW inbox snapshot but not in the OLD one.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "messages": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "from": {"type": "string"},
+                        "project": {"type": "string"},
+                        "snippet": {"type": "string"},
+                    },
+                    "required": ["from", "snippet"],
+                },
+            }
+        },
+        "required": ["messages"],
+    },
+}
+
+LANG_NAMES = {"en": "English", "pt": "Portuguese", "es": "Spanish", "fr": "French", "de": "German", "it": "Italian",
+              "ro": "Romanian", "ru": "Russian", "uk": "Ukrainian", "pl": "Polish", "nl": "Dutch", "tr": "Turkish",
+              "zh": "Chinese", "ja": "Japanese", "ar": "Arabic", "hi": "Hindi"}
+
+
+def lang_name(code):
+    return LANG_NAMES.get(code, code)
+
+
+def _or_list(codes, word="or"):
+    names = [lang_name(c) for c in codes]
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + f" {word} " + names[-1]
+
+REPLY_TOOL = {
+    "name": "handle_client_message",
+    "description": "Decide whether and how to answer the latest message in this Workana conversation.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "last_message_from": {"type": "string", "enum": ["client", "me", "system", "unknown"],
+                                  "description": "Who wrote the most recent message. 'me' is the freelancer."},
+            "client_name": {"type": "string"},
+            "project": {"type": "string", "description": "Project title the conversation is about, if visible."},
+            "client_message": {"type": "string",
+                               "description": "The client's latest message(s) since the freelancer last wrote, "
+                                              "copied exactly. Empty if the last message isn't from the client."},
+            "client_language": {"type": "string",
+                                "description": "ISO 639-1 code of client_message's language: pt, en, es, ..."},
+            "requested_language": {"type": "string",
+                                   "description": "ISO 639-1 code of a language the client explicitly asks to "
+                                                  "communicate in, in client_message (e.g. 'can we continue in "
+                                                  "Portuguese?', 'please write in English'). Empty if they don't "
+                                                  "ask. Simply writing in a language is not asking for it."},
+            "needs_reply": {"type": "boolean",
+                            "description": "False when no answer is needed: 'ok'/'thanks'/closing messages, "
+                                           "system notices, or the freelancer wrote last."},
+            "needs_you": {"type": "boolean",
+                          "description": "True when the freelancer must decide: price/budget changes or "
+                                         "negotiation; new deadlines or scope; accepting or declining a contract, "
+                                         "offer or milestone; a call at a specific time; requests for phone, email, "
+                                         "WhatsApp or any contact or payment outside Workana; payments, invoices, "
+                                         "refunds; files, access or credentials; complaints; anything the profile "
+                                         "and proposal don't cover; or when unsure."},
+            "needs_you_reason": {"type": "string"},
+            "reply": {"type": "string",
+                      "description": "The reply to send (or a safe suggested reply when needs_you is true). "
+                                     "Empty when needs_reply is false."},
+            "reply_language": {"type": "string", "description": "ISO 639-1 code of the reply's language."},
+            "must_keep": {"type": "array", "items": {"type": "string"},
+                          "description": "Exact strings in the reply that must survive rewording: prices, dates, "
+                                         "names, technology names."},
+            "summary": {"type": "string", "description": "One short line for a notification, e.g. "
+                                                         "'Mariana asks if you can start Monday'."},
