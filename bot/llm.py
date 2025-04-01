@@ -298,3 +298,103 @@ REPLY_TOOL = {
                                          "names, technology names."},
             "summary": {"type": "string", "description": "One short line for a notification, e.g. "
                                                          "'Mariana asks if you can start Monday'."},
+            "client_has_written": {"type": "boolean",
+                                   "description": "True if the client has written at least one message anywhere in "
+                                                  "this conversation (system notices don't count)."},
+            "scam_risk": {"type": "string", "enum": ["none", "low", "medium", "high"],
+                          "description": "How likely the client's messages are a scam, by the scam check."},
+            "scam_signals": {"type": "array", "items": {"type": "string"},
+                             "description": "Short plain reasons for the scam risk, in English. Empty if none."},
+            "hired": {"type": "boolean",
+                      "description": "True only if the conversation shows the freelancer was hired for the project: "
+                                     "a notice that the proposal was accepted, the project started or funds were "
+                                     "deposited, or the client clearly says they're hiring the freelancer. False "
+                                     "for 'maybe', 'I'll decide soon' or interview requests."},
+        },
+        "required": ["last_message_from", "client_name", "project", "client_message", "client_language",
+                     "requested_language", "needs_reply", "needs_you", "needs_you_reason", "reply", "reply_language", "must_keep",
+                     "summary", "client_has_written", "hired", "scam_risk", "scam_signals"],
+    },
+}
+
+QUALITY_TOOL = {
+    "name": "review_proposal",
+    "description": "Check a proposal before it is sent to the client.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "score": {"type": "integer", "minimum": 0, "maximum": 100,
+                      "description": "Would this proposal stand out to this client? 100 = excellent, 75 = good "
+                                     "enough to send, below 60 = would likely be ignored."},
+            "answers_all_questions": {"type": "boolean",
+                                      "description": "True if every question and instruction in the listing is "
+                                                     "addressed (keywords, format, things to include)."},
+            "invented_facts": {"type": "array", "items": {"type": "string"},
+                               "description": "Claims about the freelancer that the profile doesn't support "
+                                              "(experience, clients, numbers, links). Empty if none."},
+            "issues": {"type": "array", "items": {"type": "string"},
+                       "description": "Concrete problems to fix, most important first. Empty if none."},
+        },
+        "required": ["score", "answers_all_questions", "invented_facts", "issues"],
+    },
+}
+
+KICKOFF_TOOL = {
+    "name": "plan_kickoff",
+    "description": "The freelancer was hired. Write the first message to the client and plan the work.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "kickoff_message": {"type": "string",
+                                "description": "Short first message after being hired (50-120 words): thank them, "
+                                               "confirm the scope in a line or two, say what you'll do first and "
+                                               "when they'll see progress, ask for what you need (access, files, "
+                                               "examples). On the platform only: no outside contact details."},
+            "language": {"type": "string", "description": "ISO 639-1 code of kickoff_message."},
+            "delivery_days": {"type": "integer", "description": "Agreed delivery time in days, if known."},
+            "deadline": {"type": "string", "description": "Deadline as YYYY-MM-DD if a date was agreed, else empty."},
+            "milestones": {"type": "array", "items": {
+                "type": "object",
+                "properties": {"title": {"type": "string"}, "due_in_days": {"type": "integer"}},
+                "required": ["title", "due_in_days"]},
+                "description": "2-5 milestones from start to delivery."},
+            "checklist": {"type": "array", "items": {"type": "string"},
+                          "description": "3-8 concrete first steps for the freelancer."},
+        },
+        "required": ["kickoff_message", "language", "milestones", "checklist", "deadline"],
+    },
+}
+
+FOLLOWUP_TOOL = {
+    "name": "follow_up",
+    "description": "Decide whether to send one polite follow-up in a conversation that went quiet.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "should_follow_up": {"type": "boolean",
+                                 "description": "False if the client said no or hired someone else, the project is "
+                                                "closed or cancelled, the freelancer was hired, the client said "
+                                                "they'll come back on a date that hasn't passed, or the last "
+                                                "message isn't from the freelancer."},
+            "reason": {"type": "string"},
+            "message": {"type": "string",
+                        "description": "2-3 short sentences: a friendly check-in that adds something useful (a "
+                                       "next step, a question about the project), not pushy, no guilt, no new "
+                                       "price, no outside contact details. Empty if should_follow_up is false."},
+            "language": {"type": "string", "description": "ISO 639-1 code of the message."},
+        },
+        "required": ["should_follow_up", "reason", "message", "language"],
+    },
+}
+
+PROFILE_TOOL = {
+    "name": "write_profile",
+    "description": "The freelancer's BidPilot profile, updated with what their Workana profile page or resume shows.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "is_freelancer_profile": {"type": "boolean",
+                                      "description": "True if the source is a Workana freelancer profile page, or a "
+                                                     "resume or CV."},
+            "page_owner": {"type": "string",
+                           "description": "The name the profile page or resume shows for its owner, exactly as shown "
