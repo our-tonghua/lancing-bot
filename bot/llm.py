@@ -498,3 +498,103 @@ PLAN_TOOL = {
                 "type": "object",
                 "properties": {"category": {"type": "string", "enum": CATEGORIES},
                                "delta": {"type": "integer", "description": "Add to the score needed (-10 to +20)."}},
+                "required": ["category", "delta"]},
+                "description": "Kinds of work that do clearly better (negative) or worse (positive) than average."},
+            "summary": {"type": "string", "description": "2-3 plain sentences: the plan and why."},
+            "advice": {"type": "array", "items": {"type": "string"},
+                       "description": "0-3 short, concrete tips for the freelancer (profile, prices, focus)."},
+        },
+        "required": ["normal_min_score", "leftover_min_score", "leftover_hours", "extra_min_score", "extra_per_week",
+                     "max_bids_low_match", "category_adjust", "summary", "advice"],
+    },
+}
+
+STATE_TOOL = {
+    "name": "conversation_state",
+    "description": "Who wrote last in this Workana conversation, and the client's latest message.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "last_message_from": {"type": "string", "enum": ["client", "me", "system", "unknown"]},
+            "client_message": {"type": "string", "description": "The client's latest message(s), copied exactly; "
+                                                                 "empty if the last message isn't from the client."},
+        },
+        "required": ["last_message_from", "client_message"],
+    },
+}
+
+# ------------------------------------------------------------------ your prompts (Settings, Prompts)
+# How Claude writes proposals and replies. These are BidPilot's own; your text in Settings, Prompts replaces them.
+# The rules BidPilot needs (BID_ALWAYS, REPLY_ALWAYS) are always added, whatever the prompt says.
+DEFAULT_BID_PROMPT = """- First sentence: show you understood the client's specific problem. No "Dear Sir", no generic intro.
+- Mention one or two relevant things from the profile and how you would approach this project.
+- 120-250 words unless the client asks for something else. Plain text, no markdown.
+- End with one concrete question about the project.
+- Price and delivery time: follow the profile's pricing rules and the pricing note (if any), and stay within the
+  client's budget."""
+
+DEFAULT_REPLY_PROMPT = """- Answer what the client asked, clearly and briefly (usually 30-120 words), friendly and professional, like a
+  person typing in a chat.
+- No signature, no "Dear", no markdown, no emojis unless the client uses them."""
+
+PROMPT_MAX = 8000           # characters, for each of your prompts
+
+BID_ALWAYS = """Write the proposal and fill the form.
+
+These rules always apply:
+- Write in the same language as the project listing.
+- Read the whole listing. Follow every instruction in it: answer each question the client asks,
+  include any keyword or phrase they ask for, use the format they request.
+- Only use facts from the profile. If the client asks for something the profile does not cover
+  (e.g. a specific portfolio link), do not invent it; say so in notes.
+- Fill every required field. Use the field labels and the form context to understand each field
+  (amount, delivery days, message, client's questions, etc.). Skip optional fields you can't fill honestly.
+- For select fields use one of the listed option values exactly."""
+
+REPLY_ALWAYS = """You answer Workana client messages for the freelancer, writing as the freelancer (first person).
+
+Language: {language_rule}
+
+These rules always apply:
+- Use only facts from the freelancer profile and from the proposal already sent. Never invent experience, clients,
+  links, availability, dates or numbers.
+- Keep price, timeline and scope exactly as in the proposal. Never offer a discount or a new price.
+- Never share or ask for contact details or links outside Workana (phone, email, WhatsApp, Telegram, Skype, social
+  profiles), and never suggest talking or paying outside Workana: Workana forbids it.
+- Never accept, decline or confirm a contract, offer, milestone or payment. Never agree to a call at a set time.
+- When the freelancer has to decide something (see needs_you), set needs_you and still write a short, safe
+  suggested reply they can edit.
+- If the conversation ended naturally ("thanks", "ok", "talk soon"), set needs_reply to false.
+- If the client's messages show scam signs (see the scam check), set scam_risk and needs_you, and write a short,
+  polite reply that keeps the conversation and any payment on Workana. Don't accuse anyone, don't open or repeat
+  their links, and never agree to install, download or run anything they send."""
+
+YOURS = ("How to write the {what}: the freelancer's own instructions. Follow them; where they conflict with the rules "
+         "above, the rules above win.\n<{tag}>\n{text}\n</{tag}>")
+
+
+def same_text(a, b):
+    """Equal apart from spacing and line breaks."""
+    return " ".join((a or "").split()) == " ".join((b or "").split())
+
+
+def own_prompt(cfg, kind):
+    """Your own prompt for proposals ("bid") or replies ("reply"), or "" when BidPilot's is used."""
+    text = str((getattr(cfg, "prompts", None) or {}).get(kind) or "").strip()
+    return "" if same_text(text, DEFAULT_BID_PROMPT if kind == "bid" else DEFAULT_REPLY_PROMPT) else text
+
+
+def prompt_text(cfg, kind):
+    """The prompt Claude follows for proposals ("bid") or replies ("reply"): yours, or BidPilot's."""
+    return own_prompt(cfg, kind) or (DEFAULT_BID_PROMPT if kind == "bid" else DEFAULT_REPLY_PROMPT)
+
+
+def system_text(profile):
+    return f"{BASE_SYSTEM}\n\n<freelancer_profile>\n{profile}\n</freelancer_profile>"
+
+
+def draft_prompt(cfg, project_text, form, price_hint="", portfolio=None, include_links=False, examples=None,
+                 feedback=None, previous=None):
+    """What Claude reads to write a proposal and fill the form: BidPilot's rules, your proposal prompt, then the
+    project and its form."""
+    fields = json.dumps(form["fields"], ensure_ascii=False, indent=1)
