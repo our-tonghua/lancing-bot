@@ -598,3 +598,103 @@ def draft_prompt(cfg, project_text, form, price_hint="", portfolio=None, include
     """What Claude reads to write a proposal and fill the form: BidPilot's rules, your proposal prompt, then the
     project and its form."""
     fields = json.dumps(form["fields"], ensure_ascii=False, indent=1)
+    parts = [BID_ALWAYS, YOURS.format(what="proposal", tag="proposal_prompt", text=prompt_text(cfg, "bid"))]
+    if price_hint:
+        parts.append(f"<pricing_note>\n{price_hint}\n</pricing_note>")
+    if portfolio:
+        items = "\n".join(f"[{p['id']}] {p['title']}: {p.get('description', '')}"
+                          + (f" (tags: {p['tags']})" if p.get("tags") else "")
+                          + (f" Link: {p['link']}" if include_links and p.get("link") else "")
+                          for p in portfolio)
+        links = ("You may add the link of an item you mention." if include_links else
+                 "Do not include links or URLs.")
+        parts.append(f"<portfolio>\n{items}\n</portfolio>\nIf one or two portfolio items are clearly relevant, "
+                     f"mention them briefly (what it was and the result) and list their ids in portfolio_used. "
+                     f"Don't force it. {links}")
+    if examples:
+        ex = "\n\n---\n\n".join(examples)
+        parts.append(f"<proposals_that_got_replies>\n{ex}\n</proposals_that_got_replies>\nThese earlier "
+                     "proposals of the freelancer got replies. Learn from their tone, length and structure, within "
+                     "the instructions above; never copy their sentences.")
+    style = style_block(getattr(cfg, "writing_style", None))
+    if style:
+        parts.append(style)
+    parts.append(f"<project_page>\n{project_text}\n</project_page>\n\n<form_text>\n{form['context']}\n"
+                 f"</form_text>\n\n<form_fields>\n{fields}\n</form_fields>")
+    if feedback:
+        fixes = "\n".join(f"- {f}" for f in feedback)
+        parts.append(f"<previous_draft>\n{previous or ''}\n</previous_draft>\n<what_to_fix>\n{fixes}\n"
+                     "</what_to_fix>\nWrite a new version that fixes all of these, and fill the form again.")
+    return "\n\n".join(parts)
+
+
+def reply_prompt(cfg, thread_text, proposal=None, my_name="", rule="", today=None):
+    """What Claude reads to answer a client: BidPilot's rules, the scam check, your reply prompt, then the
+    conversation."""
+    parts = [REPLY_ALWAYS.format(language_rule=rule), SCAM_GUIDE,
+             YOURS.format(what="reply", tag="reply_prompt", text=prompt_text(cfg, "reply")),
+             f"Today is {(today or date.today()).isoformat()}."]
+    style = style_block(getattr(cfg, "writing_style", None))
+    if style:
+        parts.append(style)
+    if my_name:
+        parts.append(f"The freelancer's name on Workana is “{my_name}”: messages from that name are the "
+                     "freelancer's own.")
+    if proposal:
+        parts.append(f"<proposal_sent>\n{proposal}\n</proposal_sent>")
+    parts.append(f"<conversation>\n{thread_text}\n</conversation>\n\nThe most recent messages are at the end.")
+    return "\n\n".join(parts)
+
+
+class LLM:
+    def __init__(self, cfg):
+        if not cfg.api_key:
+            raise SystemExit("Anthropic API key not set. Add it with: python -m bot keys")
+        self.client = anthropic.Anthropic(api_key=cfg.api_key)
+        self.cfg = cfg
+        self.system = [{
+            "type": "text",
+            "text": system_text(cfg.profile),
+            "cache_control": {"type": "ephemeral"},  # profile is reused on every call
+        }]
+        self._no_forced = set()     # models that refused a forced tool call
+        self._no_strict = set()     # tools whose strict schema the API refused
+        self._no_between = set()    # models that refused thinking "between_tools"
+        self._no_adaptive = set()   # models that refused adaptive thinking
+        self._effort_swap = {}      # (model, level) -> the level that model takes instead (None: no effort)
+        self._max_out = {}          # models whose output limit is below MAX_OUTPUT
+
+    def _create(self, model, max_tokens, tool, tool_choice, content, extra=None, system=None):
+        kw = dict(model=model, max_tokens=max_tokens, system=system or self.system, tools=[tool],
+                  tool_choice=tool_choice, messages=[{"role": "user", "content": content}],
+                  **({"extra_body": extra} if extra else {}))
+        if max_tokens > STREAM_ABOVE:          # long thinking: streamed, so the connection never sits idle
+            with self.client.messages.stream(**kw) as stream:
+                return stream.get_final_message()
+        return self.client.messages.create(**kw)
+
+    def _effort(self, role):
+        """Your thinking effort for writing ("write") or for checking projects and messages ("match")."""
+        e = getattr(self.cfg, f"{role}_effort", "off")
+        return e if e in EFFORTS else "off"
+
+    def _level(self, model, effort):
+        """The effort level to send to this model (None: none), after any level it refused."""
+        level, seen = (effort if effort in THINK_ROOM else None), set()
+        while level and (model, level) in self._effort_swap and level not in seen:
+            seen.add(level)
+            level = self._effort_swap[(model, level)]
+        return level
+
+    def _style(self):
+        return style_block(getattr(self.cfg, "writing_style", None))
+
+    @staticmethod
+    def _tool_input(resp, tool):
+        for block in resp.content:            # thinking blocks may come first
+            if block.type == "tool_use" and block.name == tool["name"]:
+                return canon(tool["input_schema"], block.input)
+        return None
+
+    def _tool_call(self, model, tool, content, max_tokens=2000, system=None, effort="off"):
+        """Claude's answer in the tool's shape. Models that accept it are made to call the tool; newer ones that
