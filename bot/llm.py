@@ -698,3 +698,103 @@ class LLM:
 
     def _tool_call(self, model, tool, content, max_tokens=2000, system=None, effort="off"):
         """Claude's answer in the tool's shape. Models that accept it are made to call the tool; newer ones that
+        refuse that (Claude Sonnet 5.5, Opus 5.5) are asked to, with a strict schema. content: text, or content
+        blocks (e.g. a PDF and the instructions). With a thinking effort (low ... max), Claude is asked to use the
+        tool (a forced tool call skips thinking), and thinks first as much as that level says."""
+        if effort not in THINK_ROOM and model not in self._no_forced and not NO_FORCED_TOOL.search(model):
+            try:
+                resp = self._create(model, max_tokens, tool, {"type": "tool", "name": tool["name"]}, content,
+                                    system=system)
+            except anthropic.BadRequestError as e:
+                if "tool_choice" not in str(e):
+                    raise
+                self._no_forced.add(model)
+                log.info("%s doesn't take a forced tool call; asking it to use the tool instead", model)
+            else:
+                out = self._tool_input(resp, tool)
+                if out is None:
+                    raise RuntimeError("Model did not return a tool call")
+                return out
+        return self._ask_for_tool(model, tool, content, max_tokens, system, effort)
+
+    @staticmethod
+    def _add_text(content, text):
+        if isinstance(content, list):
+            return content + [{"type": "text", "text": text}]
+        return f"{content}\n\n{text}"
+
+    def _ask_for_tool(self, model, tool, content, max_tokens, system=None, effort="off"):
+        """tool_choice auto, as Anthropic's migration guide says: a strict schema, and the prompt says to use the tool.
+        effort off: no thinking first where the model allows it; low ... max: output_config.effort and adaptive
+        thinking. A model that refuses a level, adaptive thinking or the output length is asked again without it."""
+        ask = self._add_text(content, f"Answer by calling the {tool['name']} tool once, with your complete answer. "
+                                      "Don't reply in plain text.")
+        nudged, grow = False, 1
+        for _ in range(9):
+            strict = tool["name"] not in self._no_strict
+            level = self._level(model, effort)
+            between = (effort not in THINK_ROOM and bool(BETWEEN_TOOLS.search(model))
+                       and model not in self._no_between)
+            t = {**tool, "input_schema": strict_schema(tool["input_schema"]), "strict": True} if strict else tool
+            extra = {}
+            if between:
+                extra["thinking"] = {"type": "between_tools"}
+            elif level and model not in self._no_adaptive:
+                extra["thinking"] = {"type": "adaptive"}
+            if level:
+                extra["output_config"] = {"effort": level}
+            # max_tokens covers thinking too: with no up-front thinking it needs a little room, else more
+            own = None if level or between else next((lv for rx, lv in OWN_LEVEL if rx.search(model)), None)
+            room = (1000 if between else THINK_ROOM.get(level or own, 8000)) * grow
+            budget = min(max_tokens + room, self._max_out.get(model, MAX_OUTPUT))
+            try:
+                resp = self._create(model, budget, t, {"type": "auto"}, ask, extra or None, system)
+            except anthropic.BadRequestError as e:
+                msg = str(e)
+                low = msg.lower()
+                limit = re.search(r"max_tokens\D{0,20}?\d+\s*>\s*(\d+)", msg)
+                if limit and 1000 <= int(limit.group(1)) < budget:
+                    self._max_out[model] = int(limit.group(1))
+                    log.info("%s writes at most %s tokens; asking within that", model, limit.group(1))
+                    continue
+                if level and ("effort" in low or "output_config" in low):
+                    self._effort_swap[(model, level)] = EFFORT_STEP_DOWN.get(level)
+                    log.info("%s doesn't take thinking effort %s; using %s", model, level,
+                             EFFORT_STEP_DOWN.get(level) or "its own default")
+                    continue
+                if between and "thinking" in low:
+                    self._no_between.add(model)
+                    continue
+                if level and "thinking" in low and model not in self._no_adaptive:
+                    self._no_adaptive.add(model)
+                    log.info("%s doesn't take adaptive thinking; asking without it", model)
+                    continue
+                if strict and ("strict" in low or "schema" in low):
+                    self._no_strict.add(tool["name"])
+                    log.info("Strict schema refused for %s; asking without it", tool["name"])
+                    continue
+                raise
+            out = self._tool_input(resp, tool)
+            if out is not None:
+                return out
+            if resp.stop_reason == "refusal":
+                raise RuntimeError("Claude declined to answer this one.")
+            if resp.stop_reason == "max_tokens":
+                if budget >= self._max_out.get(model, MAX_OUTPUT):
+                    raise RuntimeError("Claude used all its room thinking and didn't answer. Lower the thinking "
+                                       "effort in Settings, Claude.")
+                max_tokens *= 2                        # it ran out of room before calling the tool
+                grow *= 2
+            elif nudged:
+                break
+            else:
+                nudged = True
+                ask = self._add_text(ask, f"Reminder: reply only by calling the {tool['name']} tool.")
+        raise RuntimeError(f"Claude didn't answer with the {tool['name']} tool.")
+
+    def evaluate(self, project_text, notification=False, site="Workana", hints=None):
+        if notification:
+            prompt = (f"This is a short job notification from a Telegram channel, not the full {site} page. "
+                      "Evaluate it for the freelancer. Budget, bids and other details may be missing: omit what "
+                      "you can't see, set is_open to true, and only give a low score when the work clearly "
+                      "doesn't fit the profile.\n\n<notification>\n" + project_text + "\n</notification>")
