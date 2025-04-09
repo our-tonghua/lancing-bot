@@ -798,3 +798,140 @@ class LLM:
                       "Evaluate it for the freelancer. Budget, bids and other details may be missing: omit what "
                       "you can't see, set is_open to true, and only give a low score when the work clearly "
                       "doesn't fit the profile.\n\n<notification>\n" + project_text + "\n</notification>")
+        else:
+            prompt = (f"Evaluate this {site} project for the freelancer.\n\n<project_page>\n"
+                      + project_text + "\n</project_page>")
+        prompt += "\n\n" + SCAM_GUIDE + "\n\n" + RED_FLAG_GUIDE
+        if hints:
+            prompt += ("\nPatterns found in the text (check them in context; they may be innocent): "
+                       + "; ".join(hints))
+        return self._tool_call(self.cfg.match_model, EVAL_TOOL, prompt, max_tokens=1100, effort=self._effort("match"))
+
+    def profile_from_workana(self, current, page_text, links, url):
+        """A suggested profile: today's profile with the placeholders filled from the Workana profile page."""
+        content = (f"{PROFILE_RULES}\n\n<current_profile>\n{current}\n</current_profile>\n\n"
+                   f"<workana_page url=\"{url}\">\n{page_text}\n</workana_page>\n\n"
+                   "<links>\n" + ("\n".join(links) or "(none)") + "\n</links>")
+        return self._tool_call(self.cfg.write_model, PROFILE_TOOL, content, max_tokens=6000, effort=self._effort("write"))
+
+    def profile_from_resume(self, current, name, text=None, pdf_b64=None, links=None):
+        """A suggested profile from a resume: a PDF goes to Claude as a document, other files as text."""
+        intro = f"{RESUME_RULES}\n\n<current_profile>\n{current}\n</current_profile>\n\n"
+        if pdf_b64:
+            content = [{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": pdf_b64}},
+                       {"type": "text", "text": intro + f"The resume is the attached PDF ({name})."}]
+        else:
+            content = (intro + f"<resume file=\"{name}\">\n{text}\n</resume>\n\n"
+                       + "<links>\n" + ("\n".join(links or []) or "(none)") + "\n</links>")
+        return self._tool_call(self.cfg.write_model, PROFILE_TOOL, content, max_tokens=7000, effort=self._effort("write"))
+
+    def account(self, page_text):
+        """Connects, level, ranking and plan from a Workana page, when the patterns didn't find them."""
+        return self._tool_call(
+            self.cfg.match_model, ACCOUNT_TOOL,
+            "Read the freelancer's Workana account status from this page text. Report only what it shows."
+            f"\n\n<page>\n{page_text}\n</page>", max_tokens=500, effort=self._effort("match"))
+
+    def plan_connects(self, facts):
+        return self._tool_call(
+            self.cfg.write_model, PLAN_TOOL,
+            "Plan how this freelancer should spend Workana connects for the coming days, to get the most hires. "
+            "Facts: one proposal costs one connect; weekly connects renew every Monday and unused ones are lost; "
+            "extra connects don't come back, and Workana only uses them once the weekly ones are gone; projects "
+            "with fewer proposals are easier to win. Base your plan on the numbers below; where there's little "
+            "data, stay close to the current rules. Write the summary and advice in plain English, briefly."
+            f"\n\n<facts>\n{json.dumps(facts, ensure_ascii=False, indent=1)}\n</facts>", max_tokens=1200,
+            effort=self._effort("write"))
+
+    def draft(self, project_text, form, price_hint="", portfolio=None, include_links=False, examples=None,
+              feedback=None, previous=None):
+        return self._tool_call(self.cfg.write_model, FILL_TOOL,
+                               draft_prompt(self.cfg, project_text, form, price_hint, portfolio, include_links,
+                                            examples, feedback, previous),
+                               max_tokens=3000, effort=self._effort("write"))
+
+    def review(self, project_text, form, values, proposal_text):
+        labels = {f["idx"]: f.get("label", "") for f in form["fields"]}
+        filled = "\n".join(f"- {labels.get(v['idx'], v['idx'])}: {str(v['value'])[:1500]}" for v in values)
+        own = own_prompt(self.cfg, "bid")       # your proposal prompt decides the style, length and structure
+        ask = ("Review this proposal as a demanding client and as the freelancer's editor. Check it against the "
+               "listing and the freelancer profile: does it answer every question and follow every instruction, is "
+               "it specific to this project, is it in the listing's language, is every claim supported by the "
+               "profile, are price and delivery sensible for the budget, "
+               + ("and does it follow the freelancer's own instructions below? They decide its style, length and "
+                  "structure: don't flag anything they ask for."
+                  f"\n\n<freelancer_instructions>\n{own}\n</freelancer_instructions>" if own else
+                  "is it plain text without filler or a generic intro?"))
+        return self._tool_call(
+            self.cfg.match_model, QUALITY_TOOL,
+            f"{ask}\n\n<project_page>\n{project_text}\n</project_page>\n\n<form_fields_filled>\n{filled}\n"
+            f"</form_fields_filled>\n\n<proposal>\n{proposal_text}\n</proposal>", max_tokens=1000,
+            effort=self._effort("match"))
+
+    def kickoff(self, thread_text, proposal=None, rule="", today=None):
+        parts = [f"Today is {(today or date.today()).isoformat()}. The freelancer was just hired for this project.",
+                 f"Language: {rule}" if rule else "", self._style()]
+        if proposal:
+            parts.append(f"<proposal_sent>\n{proposal}\n</proposal_sent>")
+        if thread_text:
+            parts.append(f"<conversation>\n{thread_text}\n</conversation>")
+        return self._tool_call(self.cfg.write_model, KICKOFF_TOOL, "\n\n".join(p for p in parts if p),
+                               max_tokens=1500, effort=self._effort("write"))
+
+    def follow_up(self, thread_text, proposal=None, rule="", days=3, my_name=""):
+        parts = [f"Today is {date.today().isoformat()}. The freelancer wrote last and the client hasn't answered for "
+                 f"about {days} days. Decide whether one polite follow-up makes sense, and write it.",
+                 f"Language: {rule}" if rule else "",
+                 f"The freelancer's name is “{my_name}”." if my_name else "", self._style()]
+        if proposal:
+            parts.append(f"<proposal_sent>\n{proposal}\n</proposal_sent>")
+        parts.append(f"<conversation>\n{thread_text}\n</conversation>\n\nThe most recent messages are at the end.")
+        return self._tool_call(self.cfg.write_model, FOLLOWUP_TOOL, "\n\n".join(p for p in parts if p),
+                               max_tokens=800, effort=self._effort("write"))
+
+    @staticmethod
+    def language_rule(settings, override=None, force=None, unsupported=None):
+        """The language instruction for Claude, from your settings (and the conversation's remembered language)."""
+        mine = settings.get("my_languages") or ["en"]
+        main = settings.get("main_language") or mine[0]
+        if force:
+            rule = f"Write the reply in {lang_name(force)}, whatever language the client used."
+            if unsupported:
+                rule += (f" The client asked to talk in {lang_name(unsupported)}, which the freelancer doesn't use: "
+                         f"politely say they work in {_or_list(mine, 'and')}, then answer.")
+            return rule
+        if override:
+            base = f"Reply in {lang_name(override)}: the client asked for it earlier in this conversation."
+        elif settings.get("reply_language") == "fixed":
+            base = f"Always reply in {lang_name(main)}."
+        else:
+            base = (f"If the client writes in {_or_list(mine)}, reply in that same language (the same variety, e.g. "
+                    f"Brazilian Portuguese). If they write in any other language, reply in {lang_name(main)}.")
+        if settings.get("client_requests") == "any":
+            req = "If the client's latest message asks you to use a particular language, reply in that language."
+        else:
+            req = (f"If the client's latest message asks you to use a particular language, reply in it if it's "
+                   f"{_or_list(mine)}; otherwise reply in {lang_name(main)} and politely say you work in "
+                   f"{_or_list(mine, 'and')}.")
+        return f"{base} {req}"
+
+    def reply(self, thread_text, proposal=None, my_name="", rule=""):
+        return self._tool_call(self.cfg.write_model, REPLY_TOOL, reply_prompt(self.cfg, thread_text, proposal, my_name, rule),
+                               max_tokens=1500, effort=self._effort("write"))
+
+    def thread_state(self, thread_text, my_name=""):
+        hint = f"The freelancer's name on Workana is “{my_name}”. " if my_name else ""
+        return self._tool_call(self.cfg.match_model, STATE_TOOL,
+                               f"{hint}<conversation>\n{thread_text}\n</conversation>\n"
+                               "The most recent messages are at the end.", max_tokens=600,
+                               effort=self._effort("match"))
+
+    def new_inbox_messages(self, old, new):
+        out = self._tool_call(
+            self.cfg.match_model, INBOX_TOOL,
+            f"<old_inbox>\n{old}\n</old_inbox>\n\n<new_inbox>\n{new}\n</new_inbox>\n\n"
+            "Only report genuinely new or newly-unread conversations from clients. "
+            "Ignore timestamps that merely changed (e.g. '5 min ago' -> '6 min ago').",
+            max_tokens=1000, effort=self._effort("match"),
+        )
+        return out.get("messages", [])
