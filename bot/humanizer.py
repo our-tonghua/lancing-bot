@@ -98,3 +98,53 @@ def find_id(data):
 
 def find_status(data):
     if isinstance(data, dict):
+        for k in ("status", "state", "task_status", "taskStatus"):
+            v = data.get(k)
+            if isinstance(v, str):
+                return v.strip().lower()
+        for k in ("data", "result", "task"):
+            if isinstance(data.get(k), dict):
+                s = find_status(data[k])
+                if s:
+                    return s
+    return ""
+
+
+class HumanizerError(RuntimeError):
+    pass
+
+
+PT_WORDS = {"não", "você", "vocês", "obrigado", "obrigada", "olá", "oi", "para", "com", "uma", "está", "estou",
+            "projeto", "também", "então", "mais", "muito", "posso", "sobre", "isso", "seu", "sua", "meu", "minha",
+            "fico", "trabalho", "prazo", "orçamento", "dúvida", "dúvidas", "podemos", "vamos", "aqui", "agora"}
+EN_WORDS = {"the", "and", "you", "your", "for", "with", "this", "that", "is", "are", "thanks", "thank", "can",
+            "will", "project", "we", "of", "it", "my", "be", "have", "would", "happy", "please", "let", "know"}
+
+
+def guess_lang(text):
+    """Rough check between Portuguese and English (enough to catch a humanizer that translated)."""
+    words = re.findall(r"[a-zà-ÿ]+", (text or "").lower())
+    pt = sum(w in PT_WORDS for w in words) + sum(w.endswith(("ção", "ções", "ões")) for w in words)
+    en = sum(w in EN_WORDS for w in words)
+    if pt >= 2 and pt > 1.3 * en:
+        return "pt"
+    if en >= 2 and en > 1.3 * pt:
+        return "en"
+    return "unknown"
+
+
+class Humanizer:
+    def __init__(self, cfg: dict, api_key: str = ""):
+        cfg = cfg or {}
+        self.enabled = bool(cfg.get("enabled"))
+        self.key = (api_key or "").strip()
+        self.service = service_for(cfg, self.key)
+        self.url = cfg.get("url", "")
+        self.auth_header = cfg.get("auth_header", "Authorization")
+        self.auth_prefix = cfg.get("auth_prefix", "Bearer ")
+        self.text_field = cfg.get("text_field", "text")
+        self.extra_body = cfg.get("extra_body", {}) or {}
+        self.output_path = cfg.get("output_path", "output")
+        self.min_chars = int(cfg.get("min_chars", 150))
+        self.min_words = 0
+        self.wait_seconds = float(cfg.get("wait_seconds", 150))
