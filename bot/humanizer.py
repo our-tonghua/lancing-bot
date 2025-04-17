@@ -148,3 +148,53 @@ class Humanizer:
         self.min_chars = int(cfg.get("min_chars", 150))
         self.min_words = 0
         self.wait_seconds = float(cfg.get("wait_seconds", 150))
+        if self.service == "humanizeai_pro":
+            self.url = HUMANIZEAI_PRO_URL
+            self.min_words = HUMANIZEAI_PRO_MIN_WORDS
+        self.name = SERVICES.get(self.service, "your humanizer")
+        self.problem = ""
+        if self.enabled and not (self.url and self.key):
+            # Don't stop BidPilot over this: use Claude's text as is until the humanizer is set up.
+            missing = [m for m, ok in (("endpoint URL (Settings, Humanizer)", self.url),
+                                       ("API key (Settings, Humanizer)", self.key)) if not ok]
+            self.problem = (f"The humanizer is on, but its {' and '.join(missing)} {'are' if len(missing) > 1 else 'is'} "
+                            "missing, so Claude's text is used as is.")
+            self.enabled = False
+
+    # ---------- the services ----------
+    def _call(self, text):
+        if self.service == "humanizeai_pro":
+            return self._call_humanizeai_pro(text)
+        headers = {"Content-Type": "application/json", self.auth_header: f"{self.auth_prefix}{self.key}"}
+        body = {self.text_field: text, **self.extra_body}
+        r = requests.post(self.url, json=body, headers=headers, timeout=120)
+        self._raise_for(r)
+        out = _dig(r.json(), self.output_path)
+        if not isinstance(out, str) or not out.strip():
+            raise HumanizerError(f"No text at '{self.output_path}' in the humanizer's answer: {r.text[:300]}")
+        return out.strip()
+
+    def _raise_for(self, r):
+        if r.status_code < 400:
+            return
+        try:
+            j = r.json()
+            msg = j.get("message") or j.get("error") or j.get("detail") or r.text
+            if isinstance(msg, dict):
+                msg = msg.get("message") or str(msg)
+        except ValueError:
+            msg = r.text
+        msg = re.sub(r"\s+", " ", str(msg))[:240]
+        why = {401: f"{self.name} didn't accept the API key", 403: f"{self.name} refused the API key (or it has no access to the API)",
+               402: f"{self.name} says there are no credits left", 429: f"{self.name} says there are too many requests right now"}
+        raise HumanizerError(f"{why.get(r.status_code, f'{self.name} answered {r.status_code}')}: {msg}")
+
+    def _call_humanizeai_pro(self, text):
+        """Submit the text as a task, then fetch the result until it's done."""
+        headers = {"x-api-key": self.key, "Content-Type": "application/json", "Accept": "application/json"}
+        r = requests.post(self.url, json={"text": text}, headers=headers, timeout=60)
+        self._raise_for(r)
+        try:
+            data = r.json()
+        except ValueError:
+            data = r.text
