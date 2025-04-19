@@ -198,3 +198,84 @@ class Humanizer:
             data = r.json()
         except ValueError:
             data = r.text
+        if isinstance(data, str):           # a bare answer: a task id, or the text itself
+            bare = data.strip().strip('"')
+            if bare and not re.search(r"\s", bare) and len(bare) <= 100:
+                data = {"id": bare}
+            elif bare:
+                return bare
+        out = find_text(data, text) if find_status(data) not in PENDING else None
+        if out and not find_id(data if isinstance(data, dict) else {}):
+            return out                      # answered right away
+        tid = find_id(data)
+        if not tid:
+            if out:
+                return out
+            raise HumanizerError(f"{self.name} didn't return a task id: {str(data)[:300]}")
+        end, delay = time.time() + self.wait_seconds, 2.0
+        while time.time() < end:
+            time.sleep(delay)
+            delay = min(delay + 1.0, 6.0)
+            g = requests.get(self.url, params={"id": tid}, headers=headers, timeout=60)
+            if g.status_code in (202, 204):
+                continue                    # still working
+            self._raise_for(g)
+            try:
+                d = g.json()
+            except ValueError:
+                d = g.text
+            st = find_status(d)
+            if st in FAILED:
+                raise HumanizerError(f"{self.name} couldn't humanize the text: {str(d)[:300]}")
+            if st in PENDING:
+                continue
+            out = find_text(d, text)
+            if out:
+                return out
+            if st in ("done", "completed", "complete", "success", "succeeded", "finished"):
+                raise HumanizerError(f"{self.name} finished but sent no text back: {str(d)[:300]}")
+        raise HumanizerError(f"{self.name} didn't finish within {int(self.wait_seconds)} seconds")
+
+    # ---------- checks ----------
+    @staticmethod
+    def problems(original, rewritten, must_keep):
+        """Return what the rewrite lost (empty list = safe to use)."""
+        lost = [s for s in must_keep
+                if s and s.lower() in original.lower() and s.lower() not in rewritten.lower()]
+        nums = lambda t: set(re.findall(r"\d+(?:[.,]\d+)?", t))
+        lost += [f"number {n}" for n in nums(original) - nums(rewritten)]
+        if len(rewritten) < 0.6 * len(original):
+            lost.append("text got much shorter")
+        return lost
+
+    def humanize(self, text, must_keep, language=None, min_chars=None):
+        """Returns (text_to_use, note). language: "pt"/"en" -> the rewrite must stay in it."""
+        if not self.enabled or len(text) < (self.min_chars if min_chars is None else min_chars):
+            return text, ""
+        if self.min_words and len(re.findall(r"\S+", text)) < self.min_words:
+            return text, ""                 # (too short for this service)
+        try:
+            new = self._call(text)
+        except Exception as e:
+            log.warning("Humanizer failed, using original text: %s", e)
+            return text, f"humanizer failed ({e}); original text used"
+        if language in ("pt", "en"):
+            got = guess_lang(new)
+            if got not in (language, "unknown"):
+                return text, f"humanizer changed the language to {got}; original text used"
+        lost = self.problems(text, new, must_keep)
+        if lost:
+            return text, "humanizer output dropped " + ", ".join(lost[:5]) + "; original text used"
+        return new, "humanized"
+
+    def test(self, sample):
+        """Settings, Test the humanizer: (ok, rewritten text or the reason, seconds)."""
+        if not self.key:
+            return False, "Add your humanizer API key first.", 0
+        if not self.url:
+            return False, "Add the endpoint URL first (or use a HumanizeAI.pro key).", 0
+        t0 = time.time()
+        try:
+            return True, self._call(sample), round(time.time() - t0, 1)
+        except Exception as e:
+            return False, str(e), round(time.time() - t0, 1)
