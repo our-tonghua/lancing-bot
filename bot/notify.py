@@ -48,3 +48,26 @@ class Telegram:
         if not self.enabled:
             return offset, []
         try:
+            r = requests.get(f"{self.base}/getUpdates", params={"offset": offset, "timeout": 0}, timeout=15)
+            items = r.json().get("result", [])
+        except Exception as e:
+            log.warning("Telegram getUpdates failed: %s", e)
+            return offset, []
+        out = []
+        for u in items:
+            offset = u["update_id"] + 1
+            if "callback_query" in u:
+                cq = u["callback_query"]
+                if str(cq["message"]["chat"]["id"]) == self.chat_id:
+                    out.append(("button", cq.get("data", ""), cq["id"]))
+            elif "message" in u and str(u["message"]["chat"]["id"]) == self.chat_id:
+                out.append(("text", u["message"].get("text", ""), None))
+        return offset, out
+
+    def ack(self, callback_id, text=""):
+        if self.enabled and callback_id:
+            try:
+                requests.post(f"{self.base}/answerCallbackQuery",
+                              json={"callback_query_id": callback_id, "text": text}, timeout=15)
+            except Exception:
+                pass
