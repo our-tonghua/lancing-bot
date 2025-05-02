@@ -198,3 +198,203 @@ class Bot:
         self.enqueue = None          # the runner's queue (for "Write it anyway" from Telegram)
         self.paused = self.store.kv_get("paused", "1") == "1"
         self._fl = None
+        problem = self.humanizer.problem
+        if problem != (self.store.kv_get("humanizer_problem") or ""):   # tell you once, not on every reload
+            self.store.kv_set("humanizer_problem", problem)
+            if problem:
+                self.event("warn", problem)
+
+    # ---------------- lazy parts ----------------
+    @property
+    def llm(self):
+        if self._llm is None:
+            try:
+                self._llm = LLM(self.cfg)
+            except SystemExit as e:  # e.g. no Anthropic key yet: report it, don't stop the app
+                raise RuntimeError(str(e))
+        return self._llm
+
+    @property
+    def wk(self):
+        if self._wk is None:
+            if self.cfg.browser_where == "yours":
+                self._wk = YourBrowser(self.cfg)       # your browser, through BidPilot Connector
+            else:
+                pw = self.pw_provider() if self.pw_provider else None
+                self._wk = Workana(self.cfg, self.vault.load_session(), pw=pw, saved_login=self.vault.load_session)
+            self._wk.note = lambda text: self.event("info", text)
+        return self._wk
+
+    def save_session(self):
+        if self._wk is not None and not getattr(self._wk, "yours", False):   # (your browser keeps its own login)
+            try:
+                self.vault.save_session(self._wk.session_state())
+            except Exception as e:
+                log.warning("Could not save the Workana session: %s", e)
+
+    def close_browser(self, save=True):
+        """save=False when its cookies must not overwrite a login that was just saved (one from your browser)."""
+        if self._wk is not None:
+            if save:
+                self.save_session()
+            try:
+                self._wk.close()
+            except Exception:
+                pass
+            self._wk = None
+
+    def event(self, level, text, pid=None, url=None):
+        (log.warning if level == "error" else log.info)(text)
+        self.store.add_event(level, text, pid, url)
+
+    @property
+    def fl(self):
+        if self._fl is None:
+            fc = self.cfg.platforms.get("freelancer") or {}
+            self._fl = FreelancerAPI(self.cfg.freelancer_token, fc.get("api_base") or "https://www.freelancer.com/api")
+        return self._fl
+
+    def set_paused(self, paused: bool):
+        self.paused = paused
+        self.store.kv_set("paused", "1" if paused else "0")
+        if not paused:
+            self.store.kv_set("pause_reason", "")
+            self.store.kv_set("pause_help", "")
+        self.on_pause_change(paused)
+
+    def pause(self, reason, help_text=""):
+        """Stop bidding because something needs you; the reason and what to do show on Today until you press Start."""
+        self.set_paused(True)
+        self.store.kv_set("pause_reason", reason)
+        self.store.kv_set("pause_help", help_text)
+
+    # ---------------- matching ----------------
+    def hard_reasons(self, ev, text, prescreen=False):
+        """Why a project is skipped whatever else it has: it mentions words you excluded, it's closed, it scores below
+        your minimum (a short notification: 20 lower), or it's in a language you don't answer in."""
+        f, out = self.cfg.filters, []
+        low = (text or "").lower()
+        for kw in f.get("exclude_keywords", []) or []:
+            if kw and kw.lower() in low:
+                out.append(f"excluded keyword '{kw}'")
+                break
+        if not ev.get("is_open", True):
+            out.append("not open / already applied")
+        need = int(f.get("min_score", 70)) - (20 if prescreen else 0)
+        if (ev.get("score") or 0) < need:
+            out.append(f"score {ev.get('score')} < {need}")
+        langs = f.get("languages")
+        if langs and ev.get("language") and ev["language"][:2].lower() not in langs:
+            out.append(f"language {ev['language']}")
+        return out
+
+    def hard_reason(self, ev, text, prescreen=False):
+        found = self.hard_reasons(ev, text, prescreen)
+        return found[0] if found else None
+
+    def safety(self, ev):
+        """The project's safety score, 0-100, and what lowered it: 100 minus your safety points (Settings) for each
+        red flag, by how serious Claude rates it, and for each client check the client fails. (Scam signs aren't
+        counted: Scam protection decides about those.)"""
+        pts = dict(DEFAULTS["filters"]["safety_points"])
+        pts.update({k: v for k, v in (self.cfg.filters.get("safety_points") or {}).items()
+                    if k in pts and isinstance(v, (int, float)) and not isinstance(v, bool)})
+        lost = [(pts[sev], f"{text} ({sev})") for text, sev in red_flags_of(ev)]
+        lost += [(pts["client"], problem) for problem in self.client_problems(ev)]
+        lost = [(int(round(p)), why) for p, why in lost if p > 0]
+        return {"score": max(0, 100 - sum(p for p, _ in lost)), "lost": [{"points": p, "why": w} for p, w in lost]}
+
+    def safety_level(self):
+        try:
+            return max(0, min(100, int(self.cfg.filters.get("safety_level", 70))))
+        except (TypeError, ValueError):
+            return 70
+
+    def soft_reasons(self, ev, platform):
+        """(reasons, connects pool). What can still hold a project that scores your minimum: a safety score below
+        your safety level (red flags, the client), the budget, the bids already, and your connects plan.
+        They hold its proposal for you (BidPilot never sends it by itself), or skip it if you chose that."""
+        f, out = self.cfg.filters, []
+        sf = ev.get("safety") or self.safety(ev)
+        level = self.safety_level()
+        if sf["score"] < level:
+            out.append(f"safety {sf['score']} < {level}: " + "; ".join(f"−{x['points']} {x['why']}" for x in sf["lost"]))
+        if ev.get("budget_max_usd") is not None and ev["budget_max_usd"] < f.get("min_budget_usd", 0):
+            out.append(f"budget {ev.get('budget_text') or ev['budget_max_usd']}")
+        if ev.get("existing_bids") is not None and ev["existing_bids"] > f.get("max_existing_bids", 10 ** 6):
+            out.append(f"{ev['existing_bids']} bids already")
+        need, why_need, pool = self.score_needed(ev, platform)
+        if need is None:
+            out.append(why_need)
+        elif (ev.get("score") or 0) < need:
+            out.append(f"score {ev.get('score')} < {need}" + (f": {why_need}" if why_need else ""))
+        return out, pool
+
+    def passes_filters(self, ev, text, prescreen=False, platform="workana"):
+        """(ok, why) by every check at once: ok means BidPilot may send it by itself."""
+        hard = self.hard_reason(ev, text, prescreen)
+        if hard:
+            return False, hard
+        if prescreen:
+            return True, ev.get("reasons", "")
+        soft, _ = self.soft_reasons(ev, platform)
+        return (False, "; ".join(soft)) if soft else (True, ev.get("reasons", ""))
+
+    def client_problems(self, ev):
+        """Each client check the client fails, by your settings (Check the client first). Unknown facts never count
+        against a client."""
+        cc = self.cfg.client_check
+        if not cc.get("enabled", True):
+            return []
+        c, out = ev.get("client") or {}, []
+        num = (lambda x: x if isinstance(x, (int, float)) and not isinstance(x, bool) else None)
+        rating, reviews, posted = num(c.get("rating")), num(c.get("reviews")), num(c.get("projects_posted"))
+        floor = float(cc.get("min_rating") or 0)
+        if floor and rating and (reviews or 0) > 0 and rating < floor:
+            out.append(f"client rating {rating:g} < {floor:g}")
+        if cc.get("require_payment_verified") and c.get("payment_verified") is False:
+            out.append("client's payment method isn't verified")
+        if cc.get("skip_new_clients") and (reviews is not None or posted is not None) and not reviews and (posted or 0) <= 1:
+            out.append("new client with no history")
+        hire, floor = num(c.get("hire_rate")), float(cc.get("min_hire_rate") or 0)
+        if floor and hire is not None and (posted or 0) >= 3 and hire < floor:
+            out.append(f"client hires on {hire:g}% of their projects (< {floor:g}%)")
+        return out
+
+    def client_problem(self, ev):
+        found = self.client_problems(ev)
+        return found[0] if found else None
+
+    # ---------------- bid budget ----------------
+    def pacing(self, platform="workana", now=None):
+        """Your bids for this month, spread out so the good projects at the end of the month still get one."""
+        b = self.cfg.bid_budget
+        if platform == "workana" and self.cfg.connects.get("enabled", True):
+            return {"enabled": False, "platform": platform}   # Workana uses connects (weekly + extra) instead
+        if not b.get("enabled") or platform not in (b.get("platforms") or ["freelancer"]):
+            return {"enabled": False, "platform": platform}
+        now = now or datetime.now()
+        day = max(1, min(31, int(b.get("renews_on_day") or 1)))
+
+        def on(y, m):
+            return datetime(y, m, min(day, calendar.monthrange(y, m)[1]))
+        start = on(now.year, now.month)
+        if start > now:
+            start = on(now.year - 1, 12) if now.month == 1 else on(now.year, now.month - 1)
+        end = on(start.year + 1, 1) if start.month == 12 else on(start.year, start.month + 1)
+        total = int(b.get("monthly_bids") or 0)
+        sent_cycle = self.store.sent_count(start.isoformat(timespec="seconds"), [platform])
+        try:
+            seen = json.loads(self.store.kv_get(f"bids_left:{platform}", "") or "null")
+        except ValueError:
+            seen = None
+        if seen and seen.get("at", "") >= start.isoformat(timespec="seconds"):
+            left, source = int(seen["n"]) - self.store.sent_count(seen["at"], [platform]), "site"
+        elif total:
+            left, source = total - sent_cycle, "plan"
+        else:
+            return {"enabled": False, "platform": platform, "reason": "Set how many bids you get per month."}
+        left = max(0, left)
+        base = total or (left + sent_cycle)
+        reserve = math.ceil(base * float(b.get("reserve_percent") or 0) / 100)
+        days_left = max(1, (end.date() - now.date()).days)
