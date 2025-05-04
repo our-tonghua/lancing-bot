@@ -398,3 +398,153 @@ class Bot:
         base = total or (left + sent_cycle)
         reserve = math.ceil(base * float(b.get("reserve_percent") or 0) / 100)
         days_left = max(1, (end.date() - now.date()).days)
+        daily = max(1, math.ceil((left - reserve) / days_left)) if left > reserve else 0
+        today = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+        sent_today = self.store.sent_count(today, [platform])
+        strict = int(b.get("reserve_min_score") or 85)
+        if left <= 0:
+            state, min_score = "empty", None
+        elif left <= reserve:
+            state, min_score = "reserve", strict
+        elif sent_today >= daily:
+            state, min_score = "today-used", strict
+        else:
+            state, min_score = "ok", int(self.cfg.filters.get("min_score", 70))
+        return {"enabled": True, "platform": platform, "left": left, "total": total, "reserve": reserve,
+                "daily": daily, "sent_today": sent_today, "renews": end.date().isoformat(), "days_left": days_left,
+                "state": state, "min_score": min_score, "source": source}
+
+    def pacing_problem(self, ev, platform):
+        need, why, _ = self.score_needed(ev, platform)
+        if need is None:
+            return why
+        if (ev.get("score") or 0) < need:
+            return f"saving connects: {why} (score {ev.get('score')} < {need})" if why else f"score {ev.get('score')} < {need}"
+        return None
+
+    # ---------------- Workana connects ----------------
+    def account(self):
+        try:
+            return json.loads(self.store.kv_get("account", "") or "null")
+        except ValueError:
+            return None
+
+    def connect_state(self, now=None):
+        now = now or datetime.now()
+        acc = self.account()
+        start, _ = cx.cycle_for(acc, now)
+        today = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+        return cx.state(acc, now,
+                        lambda since: self.store.sent_from("weekly", since),
+                        lambda since: self.store.sent_from("extra", since),
+                        self.store.sent_from("weekly", today),
+                        self.store.sent_from("extra", start.isoformat(timespec="seconds")))
+
+    def plan(self):
+        try:
+            return json.loads(self.store.kv_get("connect_plan", "") or "null")
+        except ValueError:
+            return None
+
+    def rules(self, st=None, with_plan=True):
+        ap = self.cfg.autopilot
+        st = st or self.connect_state()
+        plan = self.plan() if with_plan and ap.get("enabled", True) else None
+        return cx.rules_from(self.cfg.connects, self.cfg.filters.get("min_score", 70), ap.get("floor_score", 50), plan,
+                             st.get("extra_left") if st.get("known") else None)
+
+    def score_needed(self, ev, platform):
+        """(minimum match score, why it differs from usual, connects pool) for this project right now.
+        A minimum of None means: don't spend a connect/bid on it."""
+        normal = int(self.cfg.filters.get("min_score", 70))
+        if platform == "workana" and self.cfg.connects.get("enabled", True):
+            st = self.connect_state()
+            return cx.decide(st, self.rules(st), ev.get("score"), ev.get("category"), ev.get("existing_bids"))
+        p = self.pacing(platform)   # monthly bid budget on other sites
+        if not p.get("enabled"):
+            return normal, None, None
+        if p["state"] == "empty":
+            return None, f"no bids left until {p['renews']}", None
+        if p["state"] != "ok":
+            why = "your reserve is for great matches" if p["state"] == "reserve" else "today's share of bids is used"
+            return max(normal, p["min_score"]), why, None
+        return normal, None, None
+
+    def import_workana_profile(self, url=""):
+        """Read your Workana profile and suggest an updated BidPilot profile. Nothing changes until you save it
+        on the Profile page."""
+        if not self.cfg.api_key:
+            raise RuntimeError("Add your Anthropic API key (Keys & security) first.")
+        if not url:
+            self.wk.goto(DASHBOARD_URL)
+            found = self.wk.profile_links()
+            if not found:
+                raise RuntimeError("Couldn't find your profile link on your Workana dashboard. On Workana, open your "
+                                   "profile, copy its address and paste it here.")
+            url = found[0]
+        self.wk.goto(url)
+        return self.suggest_from_workana_page(url, self.wk.body_text(40000), self.wk.outside_links())
+
+    def suggest_from_workana_page(self, url, text, links):
+        """Your Workana profile page, read in BidPilot's browser or sent by the connector from yours."""
+        d = self.llm.profile_from_workana(self.cfg.profile, text, links, url)
+        if not d.get("is_freelancer_profile"):
+            raise RuntimeError(f"{url} doesn't look like a Workana freelancer profile. Paste your profile's address.")
+        sug = self._save_suggestion(d, "workana", url, links)
+        self.store.kv_set("workana_profile_url", url)          # next time, BidPilot opens it directly
+        self.event("success", "Read your Workana profile: a suggested profile is waiting on the Profile page.")
+        return sug
+
+    def suggest_from_resume(self, name, doc):
+        """doc from resume.read(): a PDF for Claude to read, or the text of a Word or text file."""
+        d = self.llm.profile_from_resume(self.cfg.profile, name, text=doc.get("text"), pdf_b64=doc.get("pdf_b64"),
+                                         links=doc.get("links"))
+        if not d.get("is_freelancer_profile"):
+            raise RuntimeError(f"{name} doesn't look like a resume or CV.")
+        sug = self._save_suggestion(d, "resume", name, doc.get("links") if doc.get("kind") == "text" else None)
+        self.event("success", f"Read your resume ({name}): a suggested profile is waiting on the Profile page.")
+        return sug
+
+    def _save_suggestion(self, d, source, where, links):
+        new = str(d.get("profile") or "").strip()
+        if len(new) < 200:
+            raise RuntimeError("Claude's suggestion came back almost empty. Try again.")
+        sug = {"made_at": datetime.now().isoformat(timespec="seconds"), "source": source,
+               "url": where if source == "workana" else "", "file": where if source == "resume" else "",
+               "owner": str(d.get("page_owner") or "")[:80], "text": new + "\n",
+               "filled": [str(x)[:160] for x in (d.get("filled") or [])][:12],
+               "missing": [str(x)[:120] for x in (d.get("still_missing") or [])][:12],
+               "removed": dropped_lines(self.cfg.profile, new),
+               "portfolio": portfolio_items(d.get("portfolio"), links)}
+        self.store.kv_set("profile_suggestion", json.dumps(sug))
+        return sug
+
+    def survey_account(self):
+        """Read connects, level, ranking (and your plan) from Workana: patterns first, Claude only if they fail."""
+        c = self.cfg.connects
+        now = datetime.now()
+        found, plan, texts = None, {}, []
+        for url in c.get("pages") or []:
+            try:
+                self.wk.goto(url)
+            except (NotLoggedIn, AttentionNeeded):
+                raise
+            except Exception as e:
+                log.info("Couldn't open %s: %s", url, e)
+                continue
+            text = self.wk.body_text()
+            texts.append((url, text))
+            p = cx.parse(text, now)
+            if found is None and p and p.get("weekly_left") is not None:
+                found = dict(p, source=url)
+        old = self.account() or {}
+        plan, plan_checked = {}, None
+        if self.cfg.api_key:
+            if found is None:   # Workana may have reworded the panel: Claude reads it
+                for url, text in texts:
+                    if not cx.LOOKS_LIKE.search(text):
+                        continue
+                    try:
+                        d = self.llm.account(cx.snippet(text, 3000))
+                    except Exception as e:
+                        log.warning("Couldn't read the account with Claude: %s", e)
