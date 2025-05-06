@@ -548,3 +548,153 @@ class Bot:
                         d = self.llm.account(cx.snippet(text, 3000))
                     except Exception as e:
                         log.warning("Couldn't read the account with Claude: %s", e)
+                        break
+                    if d.get("found") and d.get("weekly_left") is not None:
+                        found = {k: d[k] for k in ("weekly_left", "weekly_total", "extra", "level", "ranking")
+                                 if d.get(k) not in (None, "")}
+                        found["source"] = url
+                        if d.get("plan"):
+                            plan = {"plan": str(d["plan"])[:40], "plan_ends": str(d.get("plan_ends") or "")[:10]}
+                        break
+            week_ago = (now - timedelta(days=7)).isoformat(timespec="seconds")
+            if found is not None and not plan and (old.get("plan_checked_at") or "") < week_ago:
+                pages = [t for u, t in texts if "/plans" in u] or [t for u, t in texts if re.search(r"\bplan[oa]?\b", t, re.I)]
+                if pages:
+                    plan_checked = now.isoformat(timespec="seconds")   # at most once a week, found or not
+                    try:
+                        d = self.llm.account(pages[0][:6000])
+                        if d.get("plan"):
+                            plan = {"plan": str(d["plan"])[:40], "plan_ends": str(d.get("plan_ends") or "")[:10]}
+                    except Exception as e:
+                        log.warning("Couldn't read your plan with Claude: %s", e)
+        if found is None:
+            if self.store.kv_get("account_warned") != now.date().isoformat():
+                self.store.kv_set("account_warned", now.date().isoformat())
+                self.event("warn", "Couldn't find your connects on Workana's pages. Enter them in Settings, Workana "
+                                   "connects, or add the address of the page that shows them.")
+            return None
+        acc = {**{k: old[k] for k in ("plan", "plan_ends", "plan_checked_at") if old.get(k)}, **found, **plan,
+               "read_at": now.isoformat(timespec="seconds")}
+        if plan_checked:
+            acc["plan_checked_at"] = plan_checked
+        self.store.kv_set("account", json.dumps(acc))
+        key = (acc.get("weekly_left"), acc.get("weekly_total"), acc.get("extra"), acc.get("level"), acc.get("ranking"))
+        if key != (old.get("weekly_left"), old.get("weekly_total"), old.get("extra"), old.get("level"), old.get("ranking")):
+            bits = [f"{acc['weekly_left']} of {acc.get('weekly_total', '?')} weekly" if acc.get("weekly_left") is not None else "",
+                    f"{acc['extra']} extra" if acc.get("extra") is not None else "",
+                    acc.get("level") or "", (acc.get("ranking") or "").lower()]
+            self.event("info", "Read your Workana account: " + ", ".join(b for b in bits if b) + ".")
+        return acc
+
+    def plan_facts(self, st, now):
+        since90 = (now - timedelta(days=90)).isoformat(timespec="seconds")
+        res = compute_results(self.store, 90, self.cfg.auto_reply.get("mode", "auto") != "off", now)
+        cats = next((g["items"] for g in res["groups"] if g["dimension"] == "category"), [])
+        return {
+            "now": now.strftime("%A %Y-%m-%d %H:%M"),
+            "connects": {k: st.get(k) for k in ("known", "weekly_left", "weekly_total", "extra_left", "renews_at",
+                                                 "hours_left", "sent_today_weekly", "extra_this_week", "level",
+                                                 "ranking", "plan", "plan_ends")},
+            "daily_proposal_limit": self.cfg.lim("max_bids_per_day", 10),
+            "send_mode": self.cfg.mode,
+            "your_current_rules": self.rules(st, with_plan=False),
+            "limits_you_must_respect": {"lowest_score_allowed": int(self.cfg.autopilot.get("floor_score", 50)),
+                                        "highest_score": 98},
+            "projects_checked_last_7_days_by_score": self.store.score_flow((now - timedelta(days=7)).isoformat(timespec="seconds")),
+            "answers_tracked": res["tracking"],
+            "results_last_90_days": {**self.store.outcomes_by(since90),
+                                     "by_kind_of_work": {i["key"]: {"sent": i["sent"], "answered": i["replied"], "hired": i["hired"]}
+                                                         for i in cats}},
+        }
+
+    def make_plan(self, force=False, now=None):
+        """The autopilot: Claude plans how to spend connects (once a day, and after Monday's renewal)."""
+        ap = self.cfg.autopilot
+        if not ap.get("enabled", True) or not self.cfg.connects.get("enabled", True):
+            return None
+        now = now or datetime.now()
+        start, _ = cx.cycle_for(self.account(), now)
+        old = self.plan()
+        if not force and old:
+            try:
+                age = (now - datetime.fromisoformat(old["made_at"])).total_seconds() / 3600
+            except (KeyError, ValueError):
+                age = 1e9
+            if age < float(ap.get("every_hours") or 24) and old.get("cycle") == start.date().isoformat():
+                return old
+        if not self.cfg.api_key:
+            return old
+        st = self.connect_state(now)
+        d = self.llm.plan_connects(self.plan_facts(st, now))
+        raw = {k: d.get(k) for k in ("normal_min_score", "leftover_min_score", "leftover_hours", "extra_min_score",
+                                     "extra_per_week", "max_bids_low_match")}
+        raw["category_adjust"] = {x.get("category"): x.get("delta") for x in d.get("category_adjust") or [] if isinstance(x, dict)}
+        rules = cx.bounded({**cx.DEFAULT_RULES, **{k: v for k, v in raw.items() if v is not None}},
+                           self.cfg.autopilot.get("floor_score", 50), st.get("extra_left") if st.get("known") else None)
+        plan = {"made_at": now.isoformat(timespec="seconds"), "cycle": start.date().isoformat(), "rules": rules,
+                "summary": str(d.get("summary") or "")[:700], "advice": [str(a)[:300] for a in (d.get("advice") or [])[:3]]}
+        self.store.kv_set("connect_plan", json.dumps(plan))
+        self.event("info", f"New connects plan: {plan['summary']}")
+        return plan
+
+    def remember_bids_left(self, draft, platform):
+        n = draft.get("bids_left")
+        if isinstance(n, int) and not isinstance(n, bool) and 0 <= n < 100000:
+            self.store.kv_set(f"bids_left:{platform}", json.dumps({"n": n, "at": datetime.now().isoformat(timespec="seconds")}))
+
+    # ---------------- drafting ----------------
+    def pick_portfolio(self, ev, project_text, limit=8):
+        items = self.store.portfolio()
+        if len(items) <= limit:
+            return items
+        words = (lambda t: {w for w in re.findall(r"[a-zà-ú0-9+#.]{3,}", (t or "").lower())})
+        target = words(project_text[:4000] + " " + (ev.get("title") or ""))
+        items.sort(key=lambda p: -len(words(f"{p['title']} {p.get('description', '')} {p.get('tags', '')}") & target))
+        return items[:limit]
+
+    def draft_context(self, ev, project_text):
+        learned = None
+        if (self.cfg.pricing.get("strategy") or "auto") == "auto":
+            since = (datetime.now() - timedelta(days=180)).isoformat(timespec="seconds")
+            learned = learned_position(self.store.results_rows(since))
+        hint, price = price_suggest(ev, self.cfg.pricing, learned)
+        examples = winning_examples(self.store, ev.get("category"), ev.get("language")) \
+            if self.cfg.learning.get("use_examples", True) else []
+        return {"price_hint": hint, "portfolio": self.pick_portfolio(ev, project_text),
+                "include_links": bool(self.cfg.portfolio.get("include_links")), "examples": examples}, price
+
+    def _make_draft(self, project_text, form, ctx, language=None):
+        """Claude writes the proposal; free text goes through the humanizer (if on)."""
+        draft = self.llm.draft(project_text, form, **ctx)
+        notes = [draft.get("notes", "")]
+        free = set(draft.get("free_text_idx", []))
+        original_message = draft.get("proposal_text")
+        lang = (language or "")[:2].lower() or None
+        for item in draft["values"]:
+            if item["idx"] in free:
+                new, note = self.humanizer.humanize(str(item["value"]), draft.get("must_keep", []), language=lang)
+                if new != item["value"] and item["value"] == draft.get("proposal_text"):
+                    draft["proposal_text"] = new
+                item["value"] = new
+                if note and note != "humanized":
+                    notes.append(f"field {item['idx']}: {note}")
+        draft["notes"] = " | ".join(n for n in notes if n)
+        draft["message_idx"] = self._message_idx(form, draft, original_message)
+        if draft["message_idx"] is not None:  # what gets sent, after humanizing
+            for v in draft["values"]:
+                if v["idx"] == draft["message_idx"]:
+                    draft["proposal_text"] = str(v["value"])
+        return draft
+
+    def check_draft(self, project_text, form, draft, ev, pid):
+        """Problems that should be fixed before sending: (list of problems, details)."""
+        problems, info = [], {}
+        text = draft.get("proposal_text") or ""
+        allowed = self.cfg.profile
+        if self.cfg.portfolio.get("include_links"):
+            allowed += " " + " ".join(p.get("link") or "" for p in self.store.portfolio())
+        contact = contact_problem(text, allowed, strict=False)
+        if contact:
+            problems.append(f"Remove {contact}: the sites forbid contact details and outside links in proposals.")
+        filled = {int(v["idx"]) for v in draft.get("values", []) if str(v.get("value", "")).strip()}
+        for f in form["fields"]:
