@@ -698,3 +698,153 @@ class Bot:
             problems.append(f"Remove {contact}: the sites forbid contact details and outside links in proposals.")
         filled = {int(v["idx"]) for v in draft.get("values", []) if str(v.get("value", "")).strip()}
         for f in form["fields"]:
+            if f.get("required") and f["kind"] not in ("button", "checkbox", "radio", "file") and f["idx"] not in filled:
+                problems.append(f"Fill the required field “{f.get('label') or f['idx']}”.")
+        qc = self.cfg.quality_check
+        if qc.get("enabled", True) and text:
+            r = self.llm.review(project_text, form, draft.get("values", []), text)
+            info.update(score=r.get("score"), issues=(r.get("issues") or [])[:6])
+            if r.get("invented_facts"):
+                problems.append("Remove claims the profile doesn't support: " + "; ".join(r["invented_facts"][:4]))
+            if not r.get("answers_all_questions", True):
+                problems.append("Answer every question and follow every instruction in the listing.")
+            if (r.get("score") or 0) < int(qc.get("min_score") or 75):
+                problems += (r.get("issues") or ["Make it more specific to this project."])[:4]
+        dc = self.cfg.duplicate_check
+        if dc.get("enabled", True) and text:
+            since = (datetime.now() - timedelta(days=int(dc.get("days") or 30))).isoformat(timespec="seconds")
+            score, other, title = most_similar(text, self.store.sent_proposals(since, exclude_pid=pid))
+            info["similar"] = {"score": round(score, 2), "pid": other, "title": title}
+            if score >= float(dc.get("threshold") or 0.5):
+                problems.append(f"It's too similar ({round(100 * score)}%) to your proposal for “{title}”. Write it "
+                                "fresh: a different opening, structure and wording; keep the facts.")
+        return problems, info
+
+    def prepare(self, project_text, bid_url, ev, pid=None, site=WORKANA, form=None):
+        """Open the form, draft, check, revise once if needed, fill. Returns (form, draft).
+        form: given for API sites (no browser)."""
+        if form is None:
+            form = self.wk.open_form(bid_url, site)
+        ctx, price = self.draft_context(ev, project_text)
+        if form.get("api") and price.get("target") and form.get("rate") and form.get("currency") != "USD":
+            local = price["target"] / form["rate"]
+            ctx["price_hint"] += f"\nThe form takes {form['currency']}: ${price['target']:g} is about {local:,.0f} {form['currency']}."
+        draft = self._make_draft(project_text, form, ctx, ev.get("language"))
+        problems, info = self.check_draft(project_text, form, draft, ev, pid)
+        revised = False
+        if problems:
+            log.info("Draft needs work (%s); revising once", "; ".join(problems)[:300])
+            d2 = self._make_draft(project_text, form, dict(ctx, feedback=problems, previous=draft.get("proposal_text")),
+                                  ev.get("language"))
+            p2, i2 = self.check_draft(project_text, form, d2, ev, pid)
+            revised = True
+            if len(p2) <= len(problems):
+                draft, problems, info = d2, p2, i2
+        draft["quality"] = dict(info, problems=problems, revised=revised)
+        draft["needs_review"] = "; ".join(problems)[:700] if problems else ""
+        draft["suggested_price_usd"] = price.get("target")
+        if not form.get("api"):
+            try:
+                self.wk.fill(form, draft["values"])
+            except WindowClosed:
+                # the window went away while Claude was writing: open the form again, same answers
+                form = self.refill(dict(draft, form_fields=form["fields"]), bid_url, site)
+        return form, draft
+
+    @staticmethod
+    def _message_idx(form, draft, original):
+        kinds = {f["idx"]: f["kind"] for f in form["fields"]}
+        for v in draft["values"]:
+            if v["value"] in (draft.get("proposal_text"), original):
+                return v["idx"]
+        texts = [v for v in draft["values"] if kinds.get(v["idx"]) in ("textarea", "richtext")]
+        return max(texts, key=lambda v: len(str(v["value"])))["idx"] if texts else None
+
+    def refill(self, draft, bid_url, site=WORKANA):
+        """Re-open the form later (approval) and put the approved values back."""
+        if draft.get("api_project"):
+            return bid_form(draft["api_project"])
+        form = self.wk.open_form(bid_url, site)
+        old = {f["idx"]: (f["kind"], f.get("label", "")[:40]) for f in draft["form_fields"]}
+        new = {f["idx"]: (f["kind"], f.get("label", "")[:40]) for f in form["fields"]}
+        for item in draft["values"]:
+            if old.get(item["idx"]) != new.get(item["idx"]):
+                raise RuntimeError("The proposal form changed since the draft was made; not sent, for safety.")
+        self.wk.fill(form, draft["values"])
+        return form
+
+    def summary(self, pid, ev, draft, url, header):
+        price = f" · price {draft['price_usd']}" if draft.get("price_usd") else ""
+        site = NAMES.get(draft.get("platform") or "workana", "")
+        q = draft.get("quality") or {}
+        quality = f" · quality {q['score']}" if q.get("score") is not None else ""
+        held = f"\n⚠️ Held for you: {draft['needs_review']}" if draft.get("needs_review") else ""
+        if draft.get("flags"):
+            held += "\n⚠️ Doesn't pass: " + "; ".join(draft["flags"])
+        if draft.get("asked"):
+            held += "\n✍️ You asked for this proposal."
+        safe = f" · safety {ev['safety']['score']}" if isinstance(ev.get("safety"), dict) else ""
+        return (f"{header} #{pid} ({site}): {ev.get('title', '')}\n{url}\n"
+                f"Score {ev.get('score')}{safe}{quality} · {ev.get('budget_text') or 'budget n/a'} · "
+                f"bids {ev.get('existing_bids', 'n/a')}{price}{held}\n\n"
+                f"{draft['proposal_text']}\n\n{('Notes: ' + draft['notes']) if draft.get('notes') else ''}")
+
+    # ---------------- sending ----------------
+    def wait_between_sends(self):
+        last = float(self.store.kv_get("last_submit_ts", "0"))
+        gap = random.uniform(self.cfg.lim("min_delay_seconds", 90), self.cfg.lim("max_delay_seconds", 300))
+        end = last + gap
+        if end > time.time():
+            log.info("Waiting %.0fs before the next submission", end - time.time())
+        while time.time() < end:
+            if self.interrupted():
+                raise Interrupted()
+            time.sleep(1)
+
+    def send(self, pid, form, draft, ev, url):
+        title = ev.get("title", "")
+        if self.store.submitted_today() >= self.cfg.lim("max_bids_per_day", 10):
+            self.store.update(pid, status="cap-reached", note="Daily limit reached; not sent.")
+            self.event("warn", f"Daily limit reached; not sent: {title}", pid, url)
+            self.tg.send(f"Daily cap reached; not sent #{pid}: {title}\n{url}")
+            return
+        try:
+            self.wait_between_sends()
+        except Interrupted:
+            self.store.update(pid, status="awaiting", note="Stopped before sending. Send it from Review.")
+            self.event("warn", f"Stopped before sending; moved to Review: {title}", pid, url)
+            return
+        if form.get("api"):
+            ok, msg, shot = self._send_api(draft)
+        else:
+            try:
+                ok, msg = self._submit_in_window(form, draft, url)
+            except WindowClosed:
+                self.store.update(pid, status="awaiting", note="Not sent: BidPilot's browser window was closed just "
+                                                               "before sending. Send it from Review.")
+                self.event("warn", f"Not sent because the window was closed; it's in Review: {title}", pid, url)
+                self.tg.send(self.summary(pid, ev, draft, url, "🟡 Not sent (the window was closed). Send?"),
+                             buttons=[("Send", f"send:{pid}"), ("Skip", f"skip:{pid}")])
+                return
+            shot = self.wk.screenshot(f"{pid}-after-send")
+        if ok:
+            self.store.kv_set("last_submit_ts", time.time())
+            pool = None
+            if (draft.get("platform") or "workana") == "workana":
+                st = self.connect_state()
+                pool = "extra" if st.get("known") and st["weekly_left"] <= 0 and st.get("extra_left") else "weekly"
+            self.store.update(pid, status="submitted", note=msg, draft=draft, pool=pool,
+                              sent_at=datetime.now().isoformat(timespec="seconds"))
+            self.event("success", f"Proposal sent: {title}", pid, url)
+            self.tg.send(self.summary(pid, ev, draft, url, "✅ Sent"))
+        else:
+            self.store.update(pid, status="send-failed", note=msg)
+            self.event("error", f"Couldn't send: {title}. {msg}", pid, url)
+            self.tg.send(f"⚠️ Send failed #{pid}: {title}\n{url}\n{msg}", photo=shot)
+
+    def _submit_in_window(self, form, draft, url):
+        try:
+            return self.wk.submit(form, draft.get("submit_idx"))
+        except WindowClosed:
+            # nothing was clicked yet: open the form in a new window, put the same answers back, then send
+            form = self.refill(draft, draft.get("bid_url") or url, SITES.get(draft.get("platform") or "workana", WORKANA))
