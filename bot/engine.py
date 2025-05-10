@@ -848,3 +848,153 @@ class Bot:
         except WindowClosed:
             # nothing was clicked yet: open the form in a new window, put the same answers back, then send
             form = self.refill(draft, draft.get("bid_url") or url, SITES.get(draft.get("platform") or "workana", WORKANA))
+            return self.wk.submit(form, draft.get("submit_idx"))
+
+    def _send_api(self, draft):
+        """Place a bid through the Freelancer.com API. Returns (ok, message, screenshot=None)."""
+        p = draft["api_project"]
+        try:
+            amount, period, desc = read_bid(draft["values"], p)
+            fc = self.cfg.platforms.get("freelancer") or {}
+            res = self.fl.place_bid(p["id"], amount, period, desc, fc.get("milestone_percentage", 100))
+        except (FreelancerError, ValueError) as e:
+            return False, str(e), None
+        draft["bid_id"] = res.get("id")
+        draft["price_usd"] = fl_usd(amount, p) or draft.get("price_usd")
+        return True, f"Bid placed on Freelancer.com: {amount:g} {p['currency']}, {period} days.", None
+
+    def handle_project(self, slug, url, source="search", feed_text=None, dry_run=False, platform="workana",
+                       data=None, posted=None, write=False):
+        """write: you asked for this proposal, so it's written whatever the checks say, and waits for you."""
+        if platform == "freelancer":
+            return self.handle_api_project(slug, url, source, data, dry_run, posted, write=write)
+        site = SITES.get(platform, WORKANA)
+        # 1. pre-screen with the notification text, so mismatches never open the site
+        if feed_text and self.cfg.job_feed.get("prescreen", True) and len(feed_text) > 120 and not write:
+            h0 = scam_hints(feed_text)
+            ev0 = self.llm.evaluate(feed_text, notification=True, site=site.name, hints=[l for _, l in h0])
+            self._scam_merge(ev0, h0)
+            if ev0["scam_risk"] == "high" and self.cfg.scam.get("likely", "hold") == "skip":
+                pid = self.store.add(slug, url, ev0, "skipped", source, feed_text)
+                self.store.update(pid, platform=platform, scam_risk="high", category=ev0.get("category"),
+                                  note=f"Possible scam (from the notification): {self._signals(ev0)}")
+                self._scam_alert(pid, ev0, url, skipped=True)
+                return
+            # only what skips a project whatever else it has (the full page decides the rest)
+            why = self.hard_reason(ev0, feed_text, prescreen=True)
+            ok = why is None
+            if not ok:
+                pid = self.store.add(slug, url, ev0, "skipped", source, feed_text)
+                self.store.update(pid, note=f"Pre-screen (from the notification): {why}", platform=platform,
+                                  category=ev0.get("category"))
+                self.event("info", f"Skipped from the notification: {ev0.get('title') or slug} ({why})", pid, url)
+                return
+
+        # 2. the real project page
+        text, bid_url = self.wk.read_project(url, site)
+        h = scam_hints(text)
+        ev = self.llm.evaluate(text, site=site.name, hints=[l for _, l in h])
+        self._scam_merge(ev, h)
+        return self._after_evaluation(slug, url, source, feed_text, dry_run, platform, ev, text, bid_url=bid_url,
+                                      site=site, posted=posted, write=write)
+
+    def handle_api_project(self, slug, url, source, data, dry_run=False, posted=None, write=False):
+        """A Freelancer.com project: read through the API, bid through the API (no browser)."""
+        p = data or self.fl.project_by_url(url)
+        text = page_text(p)
+        h = scam_hints(text)
+        ev = self.llm.evaluate(text, site="Freelancer.com", hints=[l for _, l in h])
+        self._scam_merge(ev, h)
+        # the API's numbers are more reliable than reading them back from text
+        for k, v in (("budget_min_usd", p.get("budget_min_usd")), ("budget_max_usd", p.get("budget_max_usd")),
+                     ("existing_bids", p.get("bid_count"))):
+            if v is not None:
+                ev[k] = v
+        if p.get("type") in ("fixed", "hourly"):
+            ev["budget_type"] = p["type"]
+        if p.get("client"):
+            ev["client"] = {**(ev.get("client") or {}), **p["client"]}
+        return self._after_evaluation(p["slug"], p["url"], source, None, dry_run, "freelancer", ev, text,
+                                      api_project=p, posted=p.get("posted") or posted, write=write)
+
+    @staticmethod
+    def _scam_merge(ev, found, in_message=False):
+        """Claude's scam judgment, never lower than what the patterns alone justify."""
+        ev["scam_risk"] = worst(ev.get("scam_risk"), floor_risk(found, in_message))
+        sig = list(ev.get("scam_signals") or [])
+        for _, label in found:
+            if ev["scam_risk"] in ("medium", "high") and label not in sig:
+                sig.append(label)
+        ev["scam_signals"] = sig[:6]
+
+    @staticmethod
+    def _signals(ev):
+        return "; ".join(ev.get("scam_signals") or []) or "scam signs"
+
+    def _scam_alert(self, pid, ev, url, skipped):
+        what = "skipped, no connect spent" if skipped else "waiting for you, not sent"
+        text = f"Possible scam ({what}): {ev.get('title') or url}. {self._signals(ev)}."
+        self.event("attention", text, pid, url)
+        if self.cfg.scam.get("alert", True):
+            self.tg.send(f"⚠️ {text}\n{url}\nDon't contact or pay anyone outside Workana. If you agree it's a scam, "
+                         "report the project on Workana.",
+                         buttons=[("✍️ Write it anyway", f"write:{pid}")] if skipped else None)
+
+    def _after_evaluation(self, slug, url, source, feed_text, dry_run, platform, ev, text, bid_url=None, site=None,
+                          api_project=None, posted=None, write=False):
+        """Skip, or write the proposal. A project that scores your minimum always gets one: if a check flags it, the
+        draft waits for you with the reasons (BidPilot never sends it by itself), unless you chose to skip those.
+        With write (you asked for it), nothing skips it: the reasons are shown and the draft waits for you."""
+        ev["safety"] = self.safety(ev)
+        risk = ev.get("scam_risk") or "none"
+        sc = self.cfg.scam
+        scam_skip = not write and ((risk == "high" and sc.get("likely", "hold") == "skip") or
+                                   (risk == "medium" and sc.get("possible", "hold") == "skip"))
+        scam_flag = risk == "high" or (risk == "medium" and sc.get("possible", "hold") != "allow")
+        hard = self.hard_reason(ev, text)
+        soft, pool = self.soft_reasons(ev, platform) if (write or not (hard or scam_skip)) else ([], None)
+        scam_why = [f"possible scam: {self._signals(ev)}"] if scam_flag else []    # (Scam protection decides those)
+        if write:     # every reason, once each
+            why, flags = None, list(dict.fromkeys(self.hard_reasons(ev, text) + scam_why + soft))
+        elif hard:
+            why, flags = hard, []
+        elif scam_skip:
+            why, flags = f"possible scam: {self._signals(ev)}", []
+        elif soft and self.cfg.filters.get("on_fail", "hold") == "skip":
+            why, flags = "; ".join(soft), []
+        else:
+            why, flags = None, scam_why + soft
+        ok = why is None
+        pid = self.store.add(slug, url, ev, "matched" if ok else "skipped", source, feed_text)
+        meta = {"platform": platform, "category": ev.get("category"), "language": (ev.get("language") or "")[:2],
+                "scam_risk": risk if risk != "none" else None}
+        if posted:
+            meta["posted_at"] = posted
+        elif isinstance(ev.get("posted_minutes_ago"), int):
+            meta["posted_at"] = (datetime.now() - timedelta(minutes=ev["posted_minutes_ago"])).isoformat(timespec="seconds")
+        self.store.update(pid, **meta)
+        title = ev.get("title") or slug
+        if scam_skip:
+            self.store.update(pid, note=f"Possible scam: {self._signals(ev)}")
+            self._scam_alert(pid, ev, url, skipped=True)
+            return
+        if not ok:
+            self.store.update(pid, note=why)
+            self.event("info", f"Skipped: {title} ({why})", pid, url)
+            return
+        if write:
+            self.event("info", f"Writing the proposal you asked for: {title}", pid, url)
+        else:
+            self.event("info", f"Match {ev['score']}: {title}" + (f" (with {pool} connects)" if pool == "extra" else "")
+                       + (f". Held for you: {'; '.join(flags)}" if flags else ""), pid, url)
+        if api_project is None and not bid_url:
+            self.store.update(pid, status="no-bid-button", note="No bid button (closed, or already applied).")
+            self.event("warn", f"No bid button on {title} (closed or already applied)", pid, url)
+            return
+        mode = "dry-run" if dry_run else self.cfg.mode
+        if mode == "auto" and not (flags or write) and self.store.submitted_today() >= self.cfg.lim("max_bids_per_day", 10):
+            self.store.update(pid, status="cap-reached", note="Daily limit reached.")
+            self.event("warn", f"Daily limit reached; not drafted: {title}", pid, url)
+            return
+        try:
+            if api_project is not None:
