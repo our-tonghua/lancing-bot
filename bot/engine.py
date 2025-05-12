@@ -998,3 +998,103 @@ class Bot:
             return
         try:
             if api_project is not None:
+                form, draft = self.prepare(text, None, ev, pid, form=bid_form(api_project))
+            else:
+                form, draft = self.prepare(text, bid_url, ev, pid, site or WORKANA)
+        except NotLoggedIn:
+            self.store.update(pid, status="queued", note="Waiting for you to log in.")
+            raise
+        except AttentionNeeded:
+            self.store.update(pid, status="queued", note="Waiting: the site needs you (see the alert).")
+            raise
+        except Exception as e:
+            self.store.update(pid, status="draft-failed", note=str(e))
+            self.event("error", f"Couldn't prepare a proposal for {title}: {e}", pid, url)
+            self.tg.send(f"⚠️ Could not prepare #{pid}: {title}\n{url}\n{e}")
+            return
+        shot = None if form.get("api") else self.wk.screenshot(f"{pid}-filled")
+        draft["form_fields"] = form["fields"]
+        draft["bid_url"] = bid_url
+        draft["platform"] = platform
+        if api_project is not None:
+            draft["api_project"] = api_project
+            amount = next((v["value"] for v in draft["values"] if int(v["idx"]) == 1), None)
+            try:
+                draft["price_usd"] = fl_usd(float(re.sub(r"[^\d.]", "", str(amount))), api_project) or draft.get("price_usd")
+            except ValueError:
+                pass
+        self.remember_bids_left(draft, platform)
+        self.store.update(pid, draft=draft, price_usd=draft.get("price_usd"),
+                          price_position=price_position(draft.get("price_usd"), ev))
+
+        if flags or write:
+            draft["flags"] = flags          # why it waits for you (shown in Review); never sent by BidPilot itself
+            draft["asked"] = bool(write)
+            self.store.update(pid, draft=draft)
+        if scam_flag:
+            self._scam_alert(pid, ev, url, skipped=False)
+        held = draft.get("needs_review")
+        why_held = ("You asked for this proposal" if write else "") + \
+                   ((". " if write else "") + "Doesn't pass: " + "; ".join(flags) if flags else "")
+        if mode == "dry-run":
+            self.store.update(pid, status="dry-run", note="Draft only (dry run). You can send it from Review."
+                              + (f" {why_held}." if why_held else "") + (f" Check found: {held}" if held else ""))
+            self.event("info", f"Draft ready (dry run, not sent): {title}", pid, url)
+            self.tg.send(self.summary(pid, ev, draft, url, "📝 Dry run (not sent)"), photo=shot)
+        elif mode == "approve" or held or flags or write:
+            note = "; ".join(x for x in (
+                f"Held for you: {why_held}" if why_held else "",
+                f"Held for you by the check before sending: {held}" if held else "")
+                if x) or "Waiting for your approval."
+            self.store.update(pid, status="awaiting", note=note)
+            self.event("attention", f"{'Held for you' if (held or flags or write) else 'Waiting for your approval'}: {title}", pid, url)
+            self.tg.send(self.summary(pid, ev, draft, url, "🟡 Approve?"),
+                         buttons=[("Send", f"send:{pid}"), ("Skip", f"skip:{pid}")])
+        else:
+            self.send(pid, form, draft, ev, url)
+
+    def approve(self, pid, values=None):
+        """Send a reviewed draft, optionally with your edits: values = [{"idx", "value"}]."""
+        p = self.store.get(pid)
+        if not p or not p.get("draft") or p["status"] not in ("awaiting", "dry-run", "send-failed", "cap-reached"):
+            self.tg.send(f"#{pid} has no draft waiting to be sent.")
+            return False, "This project has no draft waiting to be sent."
+        draft, ev = json.loads(p["draft"]), json.loads(p["evaluation"] or "{}")
+        if values:
+            kinds = {f["idx"]: f["kind"] for f in draft["form_fields"]}
+            current = {v["idx"]: v for v in draft["values"]}
+            for item in values:
+                idx = int(item["idx"])
+                if idx in current and kinds.get(idx) in EDITABLE:
+                    current[idx]["value"] = str(item["value"])
+            if draft.get("message_idx") in current:
+                draft["proposal_text"] = current[draft["message_idx"]]["value"]
+            self.store.update(pid, draft=draft)
+        try:
+            form = self.refill(draft, draft["bid_url"], SITES.get(draft.get("platform") or "workana", WORKANA))
+        except (NotLoggedIn, AttentionNeeded):
+            raise
+        except Exception as e:
+            self.store.update(pid, status="send-failed", note=str(e))
+            self.event("error", f"Couldn't send {ev.get('title', '')}: {e}", pid, p["url"])
+            return False, str(e)
+        self.send(pid, form, draft, ev, p["url"])
+        p = self.store.get(pid)
+        return p["status"] == "submitted", p.get("note") or ""
+
+    # ---------------- sources ----------------
+    def search_new(self, urls=None, site=WORKANA):
+        """New project links from your saved searches on a site."""
+        out = []
+        for search in (self.cfg.search_urls if urls is None else urls):
+            for slug, url in self.wk.list_projects(search, site):
+                if not self.store.seen(slug) and slug not in [s for s, _ in out]:
+                    out.append((slug, url))
+                if len(out) >= self.cfg.lim("max_new_projects_per_cycle", 15):
+                    return out
+        return out
+
+    def freelancer_new(self):
+        """New Freelancer.com projects matching your search (API)."""
+        fc = self.cfg.platforms.get("freelancer") or {}
+        last = float(self.store.kv_get("fl_last_search", "0") or 0)
