@@ -1098,3 +1098,153 @@ class Bot:
         """New Freelancer.com projects matching your search (API)."""
         fc = self.cfg.platforms.get("freelancer") or {}
         last = float(self.store.kv_get("fl_last_search", "0") or 0)
+        since = int(last - 900) if last else int(time.time() - 6 * 3600)
+        limit = max(1, int(fc.get("max_per_check") or 10))
+        found = self.fl.search(fc.get("query", ""), fc.get("project_types") or (), fc.get("min_avg_price") or 0,
+                               fc.get("jobs") or (), limit=min(100, limit * 3), since=since)
+        self.store.kv_set("fl_last_search", time.time())
+        out = [p for p in found if p.get("id") and not self.store.seen(p["slug"])]
+        return out[:limit]
+
+    def freelancer_awards(self):
+        """Has a client awarded one of your Freelancer.com bids?"""
+        since = (datetime.now() - timedelta(days=45)).isoformat(timespec="seconds")
+        rows = {}
+        for r in self.store.awaiting_awards(since):
+            try:
+                bid = json.loads(r["draft"] or "{}").get("bid_id")
+            except ValueError:
+                bid = None
+            if bid:
+                rows[int(bid)] = r
+        if not rows:
+            return 0
+        n = 0
+        for b in self.fl.bids(list(rows)):
+            r = rows.get(int(b.get("id") or 0))
+            if r and awarded(b) and self.store.set_outcome(r["slug"], "hired"):
+                n += 1
+                self.on_hired(r["id"], platform="freelancer",
+                              note="Accept the award on Freelancer.com to start the project.")
+        return n
+
+    # ---------------- messages ----------------
+    def poll_telegram(self):
+        self.tg_offset, items = self.tg.updates(self.tg_offset)
+        self.store.kv_set("tg_offset", self.tg_offset)
+        for kind, data, cb in items:
+            if kind == "button" and ":" in data:
+                action, pid = data.split(":", 1)
+                self.tg.ack(cb, "OK")
+                if action == "send":
+                    self.approve(int(pid))
+                elif action == "skip":
+                    self.store.update(int(pid), status="skipped-by-you", note="Skipped from Telegram.")
+                elif action == "write":
+                    p = self.store.get(int(pid))
+                    if p and self.enqueue:
+                        self.enqueue({"slug": p["slug"], "url": p["url"], "source": "manual", "force": True,
+                                      "write": True, "platform": p.get("platform") or "workana"})
+                        self.tg.send(f"✍️ Writing the proposal for #{pid}. It waits for you in Review.")
+                elif action == "rsend":
+                    ok, msg = self.send_reply(int(pid))
+                    if not ok:
+                        self.tg.send(msg)
+                elif action == "rskip":
+                    self.store.reply_update(int(pid), status="skipped", note="Skipped from Telegram.")
+            elif kind == "text":
+                cmd = data.strip().lower()
+                if cmd == "/pause":
+                    self.set_paused(True)
+                    self.tg.send("Paused. Messages are still checked. /resume to continue bidding.")
+                elif cmd == "/resume":
+                    self.set_paused(False)
+                    self.tg.send("Resumed.")
+                elif cmd == "/status":
+                    self.tg.send(f"Mode {self.cfg.mode}{' (paused)' if self.paused else ''} · "
+                                 f"sent today {self.store.submitted_today()} · {self.store.status_counts()}")
+
+    def check_messages(self):
+        if self.cfg.check_inbox and self.cfg.auto_reply.get("mode", "auto") == "off":
+            try:
+                snap = self.wk.inbox_text(self.cfg.inbox_url)
+                self.on_login_ok()
+                h = hashlib.sha1(snap.encode()).hexdigest()
+                old = self.store.kv_get("inbox_snapshot")
+                if old is None:
+                    self.store.kv_set("inbox_snapshot", snap)
+                elif h != hashlib.sha1(old.encode()).hexdigest():
+                    for m in self.llm.new_inbox_messages(old, snap):
+                        text = (f"Workana message from {m['from']}"
+                                f"{' about ' + m['project'] if m.get('project') else ''}: {m['snippet']}")
+                        self.event("attention", text, url=self.cfg.inbox_url)
+                        self.tg.send(f"💬 {text}\n{self.cfg.inbox_url}")
+                    self.store.kv_set("inbox_snapshot", snap)
+            except NotLoggedIn:
+                raise
+            except Exception as e:
+                log.warning("Inbox check failed: %s", e)
+        for m in self.mail.check():
+            self.event("attention", f"Email: {m['subject']}")
+            self.tg.send(f"📧 {m['subject']}\nFrom: {m['from']}\n\n{m['snippet']}")
+
+    # ---------------- replies to clients ----------------
+    def _proposal_for(self, slugs):
+        """What we told the client: the proposal sent for this project, if we know it."""
+        for slug in slugs:
+            p = self.store.by_slug(slug)
+            if p and p.get("draft"):
+                d = json.loads(p["draft"])
+                price = f"\nPrice offered: {d['price_usd']}" if d.get("price_usd") else ""
+                return p.get("title") or slug, f"Project: {p.get('title') or slug}{price}\n\n{d.get('proposal_text', '')}"
+        return "", None
+
+    def reply_cycle(self, preview=False, limit=5):
+        """Look for new client messages and answer them (according to the reply mode)."""
+        ar = self.cfg.auto_reply
+        convs = self.wk.list_conversations(self.cfg.inbox_url, ar.get("conversation_link_pattern") or DEFAULT_CONV_PATTERN)
+        self.on_login_ok()
+        if not convs and self.store.kv_get("warned_no_conversations") is None:
+            self.store.kv_set("warned_no_conversations", "1")
+            self.event("warn", "No conversations found in your Workana inbox. If you do have messages, use "
+                               "Messages, Preview replies, and check the conversation link pattern in Settings.")
+        if preview:
+            return [self.handle_conversation(c["url"], preview=True) for c in convs[:limit]]
+        first_run = self.store.kv_get("conv_baseline") is None
+        changed = []
+        for c in convs:
+            c["hash"] = hashlib.sha1(c["preview"].encode()).hexdigest()
+            row = self.store.conv_get(c["url"])
+            if row is None or row.get("preview_hash") != c["hash"]:
+                changed.append(c)
+        if first_run:
+            for c in changed:
+                self.store.conv_set(c["url"], preview_hash=c["hash"])
+            self.store.kv_set("conv_baseline", time.time())
+            self.event("info", f"Watching your Workana messages ({len(convs)} conversations). BidPilot answers "
+                               "new client messages from now on; existing ones are left as they are.")
+            return []
+        self.reply_backlog = len(changed) > limit  # the rest are handled on a check soon after
+        out = []
+        for c in changed[:limit]:
+            try:
+                out.append(self.handle_conversation(c["url"]))
+            except NotLoggedIn:
+                raise
+            except Exception as e:
+                log.exception("Conversation %s failed", c["url"])
+                fails = int(self.store.kv_get(f"conv_fail:{c['url']}", "0")) + 1
+                self.store.kv_set(f"conv_fail:{c['url']}", fails)
+                if fails < 3:
+                    self.event("error", f"Couldn't handle a client message (will try again): {e}", url=c["url"])
+                    continue  # not marked as handled: tried again on the next check
+                self.event("error", f"Couldn't handle a client message after 3 tries, so it was skipped: {e}. "
+                                    "Open the conversation in Workana.", url=c["url"])
+            self.store.kv_set(f"conv_fail:{c['url']}", 0)
+            self.store.conv_set(c["url"], preview_hash=c["hash"])  # handled (or given up on)
+        return out
+
+    def handle_conversation(self, url, preview=False):
+        ar = self.cfg.auto_reply
+        my_name = ar.get("my_name", "")
+        override = _code((self.store.conv_get(url) or {}).get("language_override")) or None
