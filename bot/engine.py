@@ -1248,3 +1248,153 @@ class Bot:
         ar = self.cfg.auto_reply
         my_name = ar.get("my_name", "")
         override = _code((self.store.conv_get(url) or {}).get("language_override")) or None
+        text, slugs = self.wk.read_thread(url)
+        proj_title, proposal = self._proposal_for(slugs)
+        d = self.llm.reply(text, proposal, my_name, LLM.language_rule(ar, override))
+        who = d.get("last_message_from")
+        if not preview:
+            self.track_conversation(url, slugs, d, text, proj_title)
+        if who != "client" or not d.get("client_message", "").strip():
+            return {"url": url, "action": "none", "why": f"the last message is from {who}"}
+        chash = hashlib.sha1(_norm(d["client_message"]).encode()).hexdigest()
+        conv = self.store.conv_get(url) or {}
+        last_open = self.store.replies_open_for(url)
+        if not preview and (conv.get("last_client_hash") == chash or
+                            any(same_message(r["client_message"], d["client_message"]) for r in last_open)):
+            return {"url": url, "action": "none", "why": "already handled"}
+        client = d.get("client_name") or "the client"
+        project = d.get("project") or proj_title
+        found = scam_hints(d.get("client_message") or "")
+        self._scam_merge(d, found, in_message=True)
+        scam = d["scam_risk"] in ("medium", "high")
+        if not preview:
+            self.event("attention", f"Message from {client}{' about ' + project if project else ''}: "
+                                    f"{d['client_message'][:220]}", url=url)
+            if scam:
+                self.store.conv_set(url, scam=d["scam_risk"])
+                warn = f"Possible scam in a message from {client}: {self._signals(d)}."
+                self.event("attention", warn, url=url)
+                if self.cfg.scam.get("alert", True):
+                    self.tg.send(f"⚠️ {warn}\n{url}\nKeep the conversation and any payment on Workana, and don't open "
+                                 "their links or files. BidPilot won't reply on its own here.")
+        if not d.get("needs_reply"):
+            if not preview:
+                self.store.conv_set(url, last_client_hash=chash, client=client, project=project)
+            return {"url": url, "action": "none", "why": "no reply needed"}
+
+        lang = _code(d.get("client_language"))
+        expected, lang_note, unsupported, new_override = pick_language(ar, lang, _code(d.get("requested_language")), override)
+        needs_you, reason, notes = bool(d.get("needs_you")), d.get("needs_you_reason") or "", [lang_note] if lang_note else []
+        if scam:
+            needs_you, reason = True, f"Possible scam: {self._signals(d)}. Keep everything on Workana."
+        if _code(d.get("reply_language")) != expected:
+            d2 = self.llm.reply(text, proposal, my_name, LLM.language_rule(ar, force=expected, unsupported=unsupported))
+            if _code(d2.get("reply_language")) == expected and d2.get("reply"):
+                d["reply"], d["must_keep"] = d2["reply"], d2.get("must_keep") or []
+                needs_you = needs_you or bool(d2.get("needs_you"))
+                reason = reason or d2.get("needs_you_reason") or ""
+            else:
+                needs_you, reason = True, f"The reply isn't in {LANG_NAMES.get(expected, expected)}; check it."
+        reply = (d.get("reply") or "").strip()
+        original = reply
+        if ar.get("humanize", True) and reply:
+            reply, note = self.humanizer.humanize(reply, d.get("must_keep") or [], language=expected, min_chars=60)
+            if note == "humanized":
+                notes.append("Reworded by the humanizer.")
+            elif note:
+                notes.append(note[0].upper() + note[1:] + ".")
+        problem = contact_problem(reply, self.cfg.profile)
+        if problem:
+            needs_you, reason = True, f"The reply would include {problem}, and Workana forbids sharing contact details."
+        if not preview and not needs_you and \
+                self.store.conv_count_today(url) >= int(ar.get("max_per_conversation_per_day", 3)):
+            needs_you, reason = True, "Daily limit of automatic replies for this conversation reached."
+        if scam:
+            needs_you, reason = True, f"Possible scam: {self._signals(d)}. Keep everything on Workana."
+        if preview:
+            notes.insert(0, "Preview: typed into Workana to check the page, then removed. Nothing was sent."
+                            + (f" Real reply would wait for you: {reason}" if needs_you and reason else ""))
+        mode = ar.get("mode", "auto")
+        status = "preview" if preview else "needs-you" if needs_you else "awaiting" if mode == "approve" else "scheduled"
+        lo, hi = (ar.get("delay_minutes") or [2, 8])[:2]
+        send_after = time.time() + 60 * random.uniform(float(lo), float(hi)) if status == "scheduled" else None
+        if not preview:
+            for old in last_open:
+                self.store.reply_update(old["id"], status="cancelled", note="The client wrote again; replaced by a new reply.")
+        rid = self.store.reply_add(conv_url=url, client=client, project=project, client_message=d["client_message"],
+                                   client_hash=chash, client_language=lang, reply_language=expected, reply=reply,
+                                   original_reply=original, status=status, send_after=send_after,
+                                   note=" ".join(x for x in [reason if needs_you and not preview else "", *notes] if x))
+        lname = LANG_NAMES.get(expected, expected)
+        if preview:
+            self.wk.fill_message(reply)
+            self.wk.screenshot(f"reply-{rid}-preview")
+            self.wk.fill_message("")  # leave the box empty: previews are never sent
+            return {"url": url, "action": "preview", "id": rid, "language": expected, "reply": reply}
+        self.store.conv_set(url, last_client_hash=chash, client=client, project=project)
+        if new_override:
+            self.store.conv_set(url, language_override=new_override)  # remembered for this conversation
+        if status == "scheduled":
+            self.event("info", f"Reply to {client} ready in {lname}; sending in about "
+                               f"{max(1, round((send_after - time.time()) / 60))} min.", url=url)
+            self.tg.send(f"💬 {client}: {d['client_message'][:400]}\n\n↩️ Replying in {lname} in a few minutes:\n{reply}")
+        else:
+            why = reason if needs_you else "waiting for your approval"
+            self.event("attention", f"Reply to {client} needs you: {why}", url=url)
+            self.tg.send(f"💬 {client}: {d['client_message'][:400]}\n\n🟡 Suggested reply ({lname}), {why}:\n{reply}",
+                         buttons=[("Send", f"rsend:{rid}"), ("Skip", f"rskip:{rid}")])
+        return {"url": url, "action": status, "id": rid, "language": expected, "reply": reply}
+
+    def track_conversation(self, url, slugs, d, text, proj_title=""):
+        """Results: a client wrote about one of your proposals (replied), or hired you."""
+        now = datetime.now().isoformat(timespec="seconds")
+        fields = {"slugs": json.dumps(slugs)}
+        who = d.get("last_message_from")
+        if who in ("client", "me"):
+            fields.update(last_from=who, last_at=now)
+        self.store.conv_set(url, **fields)
+        if d.get("client_has_written") or who == "client":
+            for slug in slugs:
+                pid = self.store.set_outcome(slug, "replied")
+                if pid:
+                    self.event("success", f"A client answered your proposal: {self.store.get(pid)['title']}", pid, url)
+        if d.get("hired"):
+            pids = [self.store.set_outcome(slug, "hired") for slug in slugs]
+            pid = next((x for x in pids if x), None) or next(
+                (p["id"] for p in (self.store.by_slug(slug) for slug in slugs) if p and p.get("outcome") == "hired"), None)
+            if not self.store.win_by_conv(url) and not (pid and self.store.win_by_pid(pid)):
+                self.on_hired(pid, url, text, d)
+
+    # ---------------- won projects ----------------
+    def on_hired(self, pid=None, conv_url=None, thread_text="", d=None, platform=None, note=""):
+        """You were hired: a plan with milestones and a checklist, deadline reminders, and a first message."""
+        d = d or {}
+        if (pid and self.store.win_by_pid(pid)) or (conv_url and self.store.win_by_conv(conv_url)):
+            return None
+        p = self.store.get(pid) if pid else None
+        platform = platform or (p or {}).get("platform") or "workana"
+        title = (p or {}).get("title") or d.get("project") or "A project"
+        draft = {}
+        if p and p.get("draft"):
+            try:
+                draft = json.loads(p["draft"])
+            except ValueError:
+                draft = {}
+        proposal = f"Project: {title}\n\n{draft.get('proposal_text', '')}" if draft else None
+        override = _code((self.store.conv_get(conv_url) or {}).get("language_override")) if conv_url else None
+        plan = {}
+        try:
+            plan = self.llm.kickoff(thread_text, proposal, LLM.language_rule(self.cfg.auto_reply, override))
+        except Exception as e:
+            log.warning("Couldn't plan the kickoff: %s", e)
+        today = date.today()
+        days = plan.get("delivery_days") or draft.get("delivery_days") or int(self.cfg.wins.get("default_delivery_days") or 14)
+        try:
+            deadline = date.fromisoformat(plan.get("deadline") or "")
+            if deadline < today:
+                raise ValueError
+        except ValueError:
+            deadline = today + timedelta(days=int(days))
+        milestones = [{"title": m.get("title", "")[:200], "done": False,
+                       "due": min(deadline, today + timedelta(days=max(0, int(m.get("due_in_days") or 0)))).isoformat()}
+                      for m in plan.get("milestones") or [] if m.get("title")]
