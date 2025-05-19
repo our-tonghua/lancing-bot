@@ -1398,3 +1398,103 @@ class Bot:
         milestones = [{"title": m.get("title", "")[:200], "done": False,
                        "due": min(deadline, today + timedelta(days=max(0, int(m.get("due_in_days") or 0)))).isoformat()}
                       for m in plan.get("milestones") or [] if m.get("title")]
+        checklist = [{"text": str(t)[:300], "done": False} for t in plan.get("checklist") or [] if t]
+        kickoff = (plan.get("kickoff_message") or "").strip()
+        lang = _code(plan.get("language")) or "en"
+        if kickoff and self.cfg.auto_reply.get("humanize", True):
+            kickoff, _ = self.humanizer.humanize(kickoff, [], language=lang, min_chars=60)
+        price = f"${draft['price_usd']:g}" if isinstance(draft.get("price_usd"), (int, float)) else ""
+        url = (p or {}).get("url") or ""
+        wid = self.store.win_add(pid=pid, platform=platform, title=title, client=d.get("client_name") or "", url=url,
+                                 conv_url=conv_url or "", hired_at=datetime.now().isoformat(timespec="seconds"),
+                                 deadline=deadline.isoformat(), price=price, milestones=milestones,
+                                 checklist=checklist, notes=note, reminders=[], kickoff=kickoff)
+        self.event("success", f"🎉 You were hired: {title}. Deadline {deadline.isoformat()}; plan in Won projects.",
+                   pid, url or conv_url)
+        msg = (f"🎉 You were hired: {title}\nDeadline: {deadline.strftime('%a %d %b')}"
+               + (f" · {len(milestones)} milestones" if milestones else "") + (f"\n{note}" if note else ""))
+        problem = contact_problem(kickoff, self.cfg.profile) if kickoff else None
+        if kickoff and conv_url and platform == "workana":
+            rid = self.store.reply_add(conv_url=conv_url, client=d.get("client_name") or "", project=title,
+                                       client_message="", client_hash="", client_language="", reply_language=lang,
+                                       reply=kickoff, original_reply=kickoff, status="needs-you", send_after=None,
+                                       kind="kickoff",
+                                       note="You were hired. Check this first message, then send it."
+                                            + (f" It includes {problem}: edit it first." if problem else ""))
+            self.tg.send(f"{msg}\n\nFirst message for the client ({lang_name(lang)}):\n{kickoff}",
+                         buttons=[("Send", f"rsend:{rid}"), ("Skip", f"rskip:{rid}")])
+        else:
+            self.tg.send(msg + (f"\n\nSuggested first message:\n{kickoff}" if kickoff else ""))
+        return wid
+
+    def win_reminders(self, today=None):
+        """Telegram reminders before deadlines and milestones of the projects you won."""
+        today = today or date.today()
+        before = sorted({max(0, int(x)) for x in self.cfg.wins.get("remind_days_before") or [3, 1]})
+        out = []
+        for w in self.store.wins("active"):
+            sent, new = set(w.get("reminders") or []), []
+            try:
+                left = (date.fromisoformat(w.get("deadline") or "") - today).days
+            except ValueError:
+                left = None
+            if left is not None and left < 0 and "overdue" not in sent:
+                new.append(("overdue", f"⏰ {w['title']} is past its deadline ({w['deadline']})."))
+            elif left is not None:
+                due = [b for b in before if left <= b and f"deadline-{b}" not in sent]
+                if due:
+                    when = "today" if left == 0 else "tomorrow" if left == 1 else f"in {left} days"
+                    new.append((f"deadline-{min(due)}", f"⏰ {w['title']} is due {when} ({w['deadline']})."))
+                    new += [(f"deadline-{b}", None) for b in due if b != min(due)]
+            for i, m in enumerate(w.get("milestones") or []):
+                try:
+                    mleft = (date.fromisoformat(m.get("due") or "") - today).days
+                except ValueError:
+                    continue
+                if not m.get("done") and 0 <= mleft <= 1 and f"m{i}" not in sent:
+                    new.append((f"m{i}", f"📌 {w['title']}: milestone “{m['title']}” is due "
+                                         f"{'today' if mleft == 0 else 'tomorrow'}."))
+            if new:
+                for key, text in new:
+                    if text:
+                        self.event("attention", text, w.get("pid"), w.get("url") or w.get("conv_url"))
+                        self.tg.send(text)
+                        out.append(text)
+                self.store.win_update(w["id"], reminders=sorted(sent | {k for k, _ in new}))
+        return out
+
+    # ---------------- morning summary ----------------
+    def digest_text(self, now=None, extra=None):
+        now = now or datetime.now()
+        today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        yday = today - timedelta(days=1)
+        a, b = yday.isoformat(timespec="seconds"), today.isoformat(timespec="seconds")
+        sent = self.store.sent_between(a, b)
+        outcomes = self.store.outcomes_between(a, b)
+        total = sum(sent.values())
+        by_site = ", ".join(f"{NAMES.get(k, k)} {v}" for k, v in sorted(sent.items())) if len(sent) > 1 else ""
+        lines = [f"☀️ BidPilot · {now.strftime('%a %d %b')}",
+                 f"Yesterday: {total} proposal{'s' if total != 1 else ''} sent" + (f" ({by_site})" if by_site else "")
+                 + f" · {outcomes['replied']} answered · {outcomes['hired']} hired"]
+        waiting = len(self.store.awaiting())
+        replies = len(self.store.replies("needs"))
+        if waiting or replies:
+            lines.append(f"Waiting for you: {waiting} proposal{'s' if waiting != 1 else ''} to review"
+                         f" · {replies} message{'s' if replies != 1 else ''} to approve")
+        for w in self.store.wins("active"):
+            try:
+                left = (date.fromisoformat(w.get("deadline") or "") - now.date()).days
+            except ValueError:
+                continue
+            if left <= 3:
+                when = "overdue" if left < 0 else "due today" if left == 0 else f"due in {left} day{'s' if left != 1 else ''}"
+                done = sum(1 for c in w.get("checklist") or [] if c.get("done"))
+                lines.append(f"Won: {w['title']} is {when} ({done}/{len(w.get('checklist') or [])} checklist done)")
+        if self.cfg.connects.get("enabled", True):
+            st = self.connect_state(now)
+            lines.append(cx.describe(st, self.rules(st)))
+            plan = self.plan() if self.cfg.autopilot.get("enabled", True) else None
+            if plan and plan.get("summary"):
+                lines.append("Plan: " + plan["summary"])
+            ends = (st.get("plan_ends") or "") if st.get("known") else ""
+            if ends and ends <= (now.date() + timedelta(days=7)).isoformat():
