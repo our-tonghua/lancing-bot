@@ -1498,3 +1498,103 @@ class Bot:
                 lines.append("Plan: " + plan["summary"])
             ends = (st.get("plan_ends") or "") if st.get("known") else ""
             if ends and ends <= (now.date() + timedelta(days=7)).isoformat():
+                lines.append(f"Your Workana plan renews or ends on {ends}: extra connects only last while a plan is active.")
+        scams = self.store.scams_between(a, b)
+        if scams:
+            lines.append(f"Possible scams caught yesterday: {scams} (no connects spent on them)")
+        for platform in ("workana", "freelancer", "freelas99"):
+            pc = self.pacing(platform, now)
+            if pc.get("enabled"):
+                lines.append(f"Bids left on {NAMES[platform]}: {pc['left']}"
+                             + (f" of {pc['total']}" if pc.get("total") else "")
+                             + f" (renews {pc['renews']}) · about {pc['daily']} a day")
+        reason = self.store.kv_get("pause_reason", "")
+        lines.append("Status: " + (f"paused: {reason}" if reason else "paused" if self.paused else "running")
+                     + f" · mode {self.cfg.mode}")
+        lines += extra or []
+        return "\n".join(lines)
+
+    def send_digest(self, extra=None, force=False):
+        dg = self.cfg.digest
+        now = datetime.now()
+        if not force:
+            if not dg.get("enabled", True) or self.store.kv_get("digest_date") == now.date().isoformat():
+                return False
+            try:
+                hh, mm = (int(x) for x in str(dg.get("time") or "08:30").split(":")[:2])
+            except ValueError:
+                hh, mm = 8, 30
+            if (now.hour, now.minute) < (hh, mm):
+                return False
+        self.store.kv_set("digest_date", now.date().isoformat())
+        if not self.tg.enabled:
+            return False
+        self.tg.send(self.digest_text(now, extra))
+        return True
+
+    # ---------------- warning signs ----------------
+    def no_reply_check(self, now=None):
+        """Alert when many proposals in a row got no answer at all (and optionally pause)."""
+        sf = self.cfg.safety
+        n = int(sf.get("no_reply_alert_after") or 0)
+        if not n or self.cfg.auto_reply.get("mode", "auto") == "off":
+            return None  # answers are only seen when BidPilot reads your Workana messages
+        now = now or datetime.now()
+        streak = self.store.no_reply_streak((now - timedelta(days=3)).isoformat(timespec="seconds"))
+        alerted = int(self.store.kv_get("noreply_alerted", "0") or 0)
+        if streak < n:
+            if alerted:
+                self.store.kv_set("noreply_alerted", 0)
+            return None
+        if streak < alerted + n:
+            return None
+        self.store.kv_set("noreply_alerted", streak)
+        text = (f"No client has answered your last {streak} Workana proposals (sent 3+ days ago). Worth a look: "
+                "your profile, prices, or the kind of projects you bid on.")
+        self.event("attention", text)
+        if sf.get("pause_on_no_replies"):
+            self.pause(f"No answers to the last {streak} proposals",
+                       "Look at your profile, prices and the projects you bid on, then press Start.")
+            text += " BidPilot paused bidding; press Start to continue."
+        self.tg.send("📉 " + text)
+        return streak
+
+    # ---------------- follow-ups ----------------
+    def follow_up_cycle(self, limit=2):
+        """One polite follow-up in Workana conversations where you wrote last and the client went quiet."""
+        fu, ar = self.cfg.follow_ups, self.cfg.auto_reply
+        mode = fu.get("mode", "off")
+        if mode == "off":
+            return []
+        days = max(1, int(fu.get("after_days") or 3))
+        before = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+        out = []
+        for c in self.store.followup_candidates(before, limit):
+            url = c["url"]
+            self.store.conv_set(url, followup_at=datetime.now().isoformat(timespec="seconds"))  # at most one, ever
+            text, slugs = self.wk.read_thread(url)
+            if any((self.store.by_slug(sl) or {}).get("outcome") == "hired" for sl in slugs) or self.store.win_by_conv(url):
+                continue
+            proj_title, proposal = self._proposal_for(slugs)
+            override = _code(c.get("language_override")) or None
+            d = self.llm.follow_up(text, proposal, LLM.language_rule(ar, override), days, ar.get("my_name", ""))
+            client = c.get("client") or "the client"
+            if not d.get("should_follow_up") or not (d.get("message") or "").strip():
+                self.event("info", f"No follow-up for {client}: {d.get('reason') or 'not a good moment'}", url=url)
+                continue
+            lang = _code(d.get("language")) or "en"
+            msg = d["message"].strip()
+            if ar.get("humanize", True):
+                msg, _ = self.humanizer.humanize(msg, [], language=lang, min_chars=60)
+            problem = contact_problem(msg, self.cfg.profile)
+            status = "awaiting" if mode == "approve" or problem else "scheduled"
+            lo, hi = (ar.get("delay_minutes") or [2, 8])[:2]
+            send_after = time.time() + 60 * random.uniform(float(lo), float(hi)) if status == "scheduled" else None
+            note = f"Follow-up: no answer for {days}+ days." + (f" It includes {problem}: edit it first." if problem else "")
+            rid = self.store.reply_add(conv_url=url, client=client, project=c.get("project") or proj_title,
+                                       client_message="", client_hash="", client_language="", reply_language=lang,
+                                       reply=msg, original_reply=d["message"].strip(), status=status,
+                                       send_after=send_after, note=note, kind="followup")
+            if status == "scheduled":
+                self.event("info", f"Follow-up to {client} scheduled: {msg[:140]}", url=url)
+            else:
