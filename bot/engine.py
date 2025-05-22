@@ -1598,3 +1598,153 @@ class Bot:
             if status == "scheduled":
                 self.event("info", f"Follow-up to {client} scheduled: {msg[:140]}", url=url)
             else:
+                self.event("attention", f"Follow-up to {client} waits for your approval", url=url)
+                self.tg.send(f"🔁 Follow-up for {client} (no answer for {days}+ days):\n{msg}",
+                             buttons=[("Send", f"rsend:{rid}"), ("Skip", f"rskip:{rid}")])
+            out.append(rid)
+        return out
+
+    def send_reply(self, rid, text=None, verify=True):
+        """Send a reply (scheduled, or approved by you). Re-reads the conversation first."""
+        r = self.store.reply_get(rid)
+        if not r or r["status"] not in ("scheduled", "awaiting", "needs-you", "failed", "preview"):
+            return False, "This reply isn't waiting to be sent."
+        kind = r.get("kind") or "reply"
+        ar = self.cfg.auto_reply
+        if text is not None and text.strip():
+            problem = contact_problem(text, self.cfg.profile)
+            if problem and r["status"] == "scheduled":
+                return False, f"Not sent: it includes {problem}."
+            self.store.reply_update(rid, reply=text.strip())
+            r["reply"] = text.strip()
+        thread, _ = self.wk.read_thread(r["conv_url"])
+        here = getattr(getattr(self.wk, "page", None), "url", "") or ""   # the message is only sent on this page
+        if verify:
+            st = self.llm.thread_state(thread, ar.get("my_name", ""))
+            last = st.get("last_message_from")
+            if kind == "followup" and last == "client":
+                self.store.reply_update(rid, status="cancelled", note="The client wrote in the meantime.")
+                self.store.conv_set(r["conv_url"], preview_hash="")
+                return False, "The client wrote in the meantime, so the follow-up wasn't sent."
+            if kind in ("reply", "kickoff") and last == "me":
+                self.store.reply_update(rid, status="cancelled", note="You already wrote in Workana.")
+                return False, "You already wrote in Workana, so this one wasn't sent."
+            if kind == "reply" and last == "client" and not same_message(st.get("client_message"), r["client_message"]):
+                self.store.reply_update(rid, status="cancelled", note="The client wrote again; a new reply will be drafted.")
+                self.store.conv_set(r["conv_url"], preview_hash="")  # look at it again on the next check
+                return False, "The client wrote again, so BidPilot drafts a new reply instead."
+        keys = typist.plan(r["reply"], ar.get("typing_wpm", 70)) if ar.get("type_like_person", True) else None
+        who = r.get("client") or "a client"
+        self.on_busy(f"Typing a message to {who} (about {max(1, round(typist.seconds(keys)))} s)" if keys
+                     else f"Sending a message to {who}")
+        ok, msg = self.wk.send_message(r["reply"], bool(ar.get("send_with_enter")), keys=keys, expect=here)
+        lname = LANG_NAMES.get(r["reply_language"], r["reply_language"])
+        if ok:
+            self.store.reply_update(rid, status="sent")  # keep the note (language, humanizer) as history
+            self.store.conv_add_reply(r["conv_url"])
+            self.store.conv_set(r["conv_url"], last_from="me", last_at=datetime.now().isoformat(timespec="seconds"))
+            self.event("success", f"Replied to {r['client']} in {lname}: {r['reply'][:140]}", url=r["conv_url"])
+            self.tg.send(f"✅ Replied to {r['client']} ({lname}):\n{r['reply']}")
+        else:
+            self.store.reply_update(rid, status="failed", note=msg)
+            self.event("error", f"Couldn't send the reply to {r['client']}: {msg}", url=r["conv_url"])
+            self.tg.send(f"⚠️ Reply to {r['client']} not sent: {msg}\n{r['conv_url']}")
+        return ok, msg
+
+    def send_due_replies(self):
+        for r in self.store.replies_due(time.time()):
+            if self.interrupted():
+                return
+            try:
+                self.send_reply(r["id"])
+            except NotLoggedIn:
+                raise
+            except WindowClosed:
+                log.info("The window was closed before reply %s was typed; it's sent in a new window next round", r["id"])
+                return
+            except Exception as e:
+                log.exception("Reply %s failed", r["id"])
+                self.store.reply_update(r["id"], status="failed", note=str(e))
+                self.event("error", f"Couldn't send a reply: {e}", url=r["conv_url"])
+
+    def in_active_hours(self):
+        start, end = self.cfg.lim("active_hours", [0, 24])
+        return start <= datetime.now().hour < end
+
+
+class Runner(threading.Thread):
+    """Background worker. Every browser action happens on this thread."""
+
+    def __init__(self, cfg_path, vault, store=None):
+        super().__init__(name="bot-runner", daemon=True)
+        self.cfg_path = cfg_path
+        self.vault = vault
+        self.store = store or Store()
+        BRIDGE.paired = bool(self.store.kv_get("connector_token"))     # (whether a browser was ever connected)
+        self.cmds = queue.Queue()
+        self.jobs = collections.deque()
+        self.lock = threading.RLock()
+        self.shutdown_event = threading.Event()
+        self.halt = threading.Event()          # "stop" pressed: interrupt long waits
+        self.reload_needed = threading.Event()
+        self.feed = None
+        self.bot = None
+        self.cfg = None
+        self.error = ""
+        self.busy = ""
+        self.current = ""
+        self.workana_login = "unknown"
+        self.login_resume = False      # BidPilot was running when Workana asked to log in: it carries on once it can
+        self._pw = None
+        self._login_wk = None
+        self.hold_window = False      # paused on a security check: BidPilot's window stays open for you to pass it
+        self.check_reason = ""        # ...and that pause's reason: once you've passed the check, BidPilot carries on
+        self.next_check_watch = 0.0
+        self.browser_reason = ""      # paused because your browser was away: once it's back, BidPilot carries on
+        self.resume_after = False     # ...and whether it was running before (a link you asked about while it was
+                                      # stopped goes ahead, but BidPilot stays stopped)
+        self.login_checks = {}        # connector code -> "ok", "needed", "check" or "error" (a login from your browser)
+        self.next_search = 0.0
+        self.next_inbox = time.time() + 20
+        self.next_messages = time.time() + 60
+        self.next_tg = 0.0
+        self.next_house = time.time() + 15
+        self.next_followups = time.time() + 300
+        self.next_freelancer = time.time() + 30
+        self.next_awards = time.time() + 120
+        self.next_freelas99 = time.time() + 45
+        self.next_survey = time.time() + 40
+        self.errors_in_row = 0
+        self.site_login = {}                    # site key -> "saved" / "needed", for sites other than Workana
+        self._login_site = None
+        self._load()
+        self._requeue()
+
+    def _restore_login(self, before):
+        """Back to the Workana login BidPilot had before a login from your browser (none: no login)."""
+        try:
+            if self.bot:
+                self.bot.close_browser(save=False)
+        except Exception:
+            log.debug("Closing the browser failed", exc_info=True)
+        if before and before.get("cookies"):
+            self.vault.save_session(before)
+        else:
+            self.vault.clear_session()
+
+    def _requeue(self):
+        """Jobs that were waiting when BidPilot last stopped go back in the queue."""
+        since = (datetime.now() - timedelta(hours=24)).isoformat(timespec="seconds")
+        for r in self.store.queued(since):
+            self.jobs.append({"slug": r["slug"], "url": r["url"], "source": r.get("source") or "manual",
+                              "text": r.get("feed_text"), "platform": r.get("platform") or "workana",
+                              "queued_at": time.time()})
+
+    # ---------- setup ----------
+    def _playwright(self):
+        if self._pw is None:
+            from playwright.sync_api import sync_playwright
+            self._pw = sync_playwright().start()
+        return self._pw
+
+    def _load(self):
