@@ -1748,3 +1748,153 @@ class Runner(threading.Thread):
         return self._pw
 
     def _load(self):
+        old_browser = None
+        if self.bot is not None:
+            old_browser = self.bot._wk
+        try:
+            cfg = Config(self.cfg_path)
+            cfg.apply_secrets(self.vault.secrets, strict=False)
+            bot = Bot(cfg, self.vault, self.store, pw_provider=self._playwright)
+            bot.enqueue = self.enqueue_job
+            bot.on_pause_change = self._pause_changed
+            bot.on_login_ok = self._login_ok
+            bot.on_busy = self._set_busy
+        except SystemExit as e:
+            self.error = str(e)
+            self.bot = None
+            return
+        if old_browser is not None:
+            same = (self.cfg and self.cfg.headless == cfg.headless and self.cfg.channel == cfg.channel
+                    and self.cfg.browser_where == cfg.browser_where)
+            if same:
+                bot._wk = old_browser
+                old_browser.cfg = cfg
+                old_browser.note = lambda text: bot.event("info", text)
+                old_browser._saved_login = self.vault.load_session
+            else:
+                self.bot.close_browser()
+        bot.interrupted = lambda: self.halt.is_set() or self.shutdown_event.is_set()
+        self.cfg, self.bot, self.error = cfg, bot, ""
+        if not cfg.api_key:
+            self.error = "Add your Anthropic API key (Keys & security) so the bot can read and write proposals."
+
+    # ---------- called from other threads ----------
+    def command(self, *cmd):
+        if cmd[0] == "stop":
+            self.halt.set()
+        self.cmds.put(cmd)
+
+    def request_reload(self):
+        self.reload_needed.set()
+
+    def enqueue_job(self, job):
+        """job: {slug, url, source, text?, force?, dry_run?, posted?}"""
+        slug = job["slug"]
+        existing = self.store.by_slug(slug)
+        if existing and not job.get("force") and existing["status"] != "queued":
+            return False
+        with self.lock:
+            if any(j["slug"] == slug for j in self.jobs):
+                return False
+            job.setdefault("queued_at", time.time())
+            self.jobs.append(job)
+        title = (job.get("data") or {}).get("title") or guess_title(job.get("text"), slug)
+        pid = self.store.add(slug, job["url"], {"title": title}, "queued", job.get("source", "manual"),
+                             job.get("text"))
+        self.store.update(pid, platform=job.get("platform") or "workana")
+        where = {"telegram": "Telegram", "search": "your Workana search", "manual": "you",
+                 "freelancer": "Freelancer.com", "freelas99": "your 99Freelas search"}.get(job.get("source"), "")
+        self.event("info", f"New job from {where}: {title}", pid, job["url"])
+        return True
+
+    def event(self, level, text, pid=None, url=None):
+        self.store.add_event(level, text, pid, url)
+
+    def is_running(self):
+        return bool(self.bot) and not self.bot.paused
+
+    def snapshot(self):
+        with self.lock:
+            queued = len(self.jobs)
+        cfg = self.cfg
+        return {
+            "running": self.is_running(),
+            "mode": cfg.mode if cfg else "",
+            "busy": self.busy,
+            "current": self.current,
+            "error": self.error,
+            "queued": queued,
+            "workana_login": self.workana_login,
+            "workana_session_saved": bool((self.vault.load_session() or {}).get("cookies")),
+            "login_window_open": self._login_wk is not None,
+            "active_hours": cfg.lim("active_hours", [0, 24]) if cfg else [0, 24],
+            "in_active_hours": self.bot.in_active_hours() if self.bot else True,
+            "cap": cfg.lim("max_bids_per_day", 10) if cfg else 0,
+            "search_enabled": bool(cfg and cfg.search_enabled),
+            "feed_enabled": bool(cfg and cfg.job_feed.get("enabled")),
+            "pause_reason": self.store.kv_get("pause_reason", "") or "",
+            "pause_help": self.store.kv_get("pause_help", "") or "",
+            "check_window_open": self.hold_window,
+            "pacing": [self.bot.pacing(k) for k in ("workana", "freelancer", "freelas99")] if self.bot else [],
+            "platforms": {k: bool((cfg.platforms.get(k) or {}).get("enabled")) for k in ("workana", "freelancer", "freelas99")}
+            if cfg else {},
+            "site_login": dict(self.site_login),
+            "login_site": self._login_site,
+            "in_docker": IN_DOCKER,
+            # where BidPilot opens Workana: its own window, or your browser through BidPilot Connector
+            "browser_where": cfg.browser_where if cfg else "bidpilot",
+            "browser_paired": bool(self.store.kv_get("connector_token")),
+            "browser_connected": BRIDGE.connected(),
+            "wins_active": len(self.store.wins("active")),
+            **self._connects_view(),
+        }
+
+    def _connects_view(self):
+        bot = self.bot
+        if bot is None or not bot.cfg.connects.get("enabled", True):
+            return {"connects": None, "plan": None}
+        try:
+            st = bot.connect_state()
+            rules = bot.rules(st)
+            plan = bot.plan() if bot.cfg.autopilot.get("enabled", True) else None
+        except Exception as e:
+            log.warning("Connects view failed: %s", e)
+            return {"connects": None, "plan": None}
+        return {"connects": {**st, "line": cx.describe(st, rules), "phase": cx.phase(st, rules), "rules": rules},
+                "plan": plan}
+
+    # ---------- the loop ----------
+    def run(self):
+        while not self.shutdown_event.is_set():
+            try:
+                self.step()
+            except NotLoggedIn as e:
+                self._guarded(self._login_needed, e)
+            except AttentionNeeded as e:
+                self._guarded(self._attention, e)
+            except (Exception, SystemExit) as e:
+                log.exception("Runner error")
+                self.event("error", f"Unexpected error: {e}")
+                self._count_error(e)
+                time.sleep(5)
+            time.sleep(0.5)
+        self._close_all()
+
+    def _guarded(self, fn, e):
+        """Handling a pause must never stop the loop itself: then nothing would run until a restart."""
+        try:
+            fn(e)
+        except Exception:
+            log.exception("Couldn't handle %s", type(e).__name__)
+            if self.bot is not None:
+                try:
+                    self.bot.set_paused(True)
+                except Exception:
+                    pass
+
+    # ---------- warning signs ----------
+    def _attention(self, e):
+        """The site shows a security check or a warning: pause everything and say what to do."""
+        bot = self.bot
+        shot = None
+        if bot is not None and bot._wk is not None:
