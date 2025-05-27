@@ -1898,3 +1898,103 @@ class Runner(threading.Thread):
         bot = self.bot
         shot = None
         if bot is not None and bot._wk is not None:
+            try:
+                shot = bot.wk.screenshot("attention")
+            except Exception:
+                pass
+        reason = e.detail
+        self.resume_after = bot is not None and not bot.paused
+        host = (e.url or "").split("://")[-1].split("/")[0].lower()
+        site = next((x for x in SITES.values() if host.endswith(x.host)), WORKANA)
+        if e.kind == "captcha":
+            # The check is for BidPilot's own browser: passing it in your Chrome doesn't help, so it has to be
+            # passed in BidPilot's window. A visible one stays open for that; with no window, the login one does.
+            try:
+                window = bot is not None and bot._wk is not None and not bot._wk.headless and bot._wk.state() == "ok"
+            except Exception:
+                window = False
+            if window and getattr(bot._wk, "yours", False):
+                self.hold_window = True
+                self.check_reason = reason
+                bot._wk.show()
+                help_text = ("Click “Verify you are human” in the Workana tab BidPilot opened in your browser (it's now "
+                             "in front). BidPilot carries on by itself once it's passed.")
+            elif window:
+                self.hold_window = True
+                self.check_reason = reason
+                help_text = ("Click “Verify you are human” in BidPilot's browser window (it stays open for this). "
+                             "BidPilot carries on by itself once it's passed.")
+            elif bot is not None and self.cfg and self.cfg.browser_where == "yours":
+                help_text = ("Workana showed a security check in your browser. Open Workana there and pass it, then "
+                             "press Start.")
+            elif site.key == "workana":
+                help_text = ("Go to Job sources → Workana login and click Log in again. In the window that opens, go "
+                             "to your Workana inbox and pass the check, click “I've logged in”, then press Start.")
+            else:
+                help_text = (f"Log in to {site.name} again from Job sources. Pass the check in the window that opens, "
+                             "click “I've logged in”, then press Start.")
+        elif e.kind == "browser":
+            self.browser_reason = reason
+            if self.store.kv_get("connector_token"):
+                help_text = ("Open your browser (BidPilot Connector connects by itself within half a minute), or wake "
+                             "your computer. BidPilot carries on by itself when your browser is back.")
+            else:
+                help_text = ("Open BidPilot in the browser where you're logged in to Workana, with BidPilot Connector "
+                             "added (README, BidPilot Connector): it connects by itself, and BidPilot carries on.")
+        else:
+            help_text = f"Open {site.name} in your browser and read it. When everything is fine, press Start."
+        if bot is not None:
+            bot.pause(reason, help_text)
+            bot.tg.send(f"⛔ BidPilot paused: {reason}.\n{help_text} (Or send /resume when it's done.)\n{e.url}",
+                        photo=shot)
+        self.event("error", f"Paused: {reason}. {help_text}", url=e.url)
+
+    def _watch_check(self, bot):
+        """Paused on a security check, with BidPilot's window open for you: once you've passed it there, carry on
+        (the project it stopped on goes first). True when it did."""
+        now = time.time()
+        if now < self.next_check_watch or bot._wk is None or not bot.paused:
+            return False
+        self.next_check_watch = now + 3
+        if not self.check_reason or self.store.kv_get("pause_reason") != self.check_reason:
+            return False                   # paused for something else since then: that waits for Start
+        wk = bot._wk
+        try:
+            if wk.state() != "ok" or not wk.page.url.startswith("http"):
+                return False               # window closed: Start opens it again
+            if wk.page_check(unreadable=("unknown", "")):
+                return False               # still the check (or now a warning, which needs you)
+        except Exception:
+            return False
+        bot.save_session()                 # what passing it gave BidPilot's browser stays with your login
+        self.hold_window, self.check_reason = False, ""
+        self._carry_on(bot)
+        self.event("success", "Security check passed. BidPilot carries on.")
+        try:
+            bot.tg.send("✅ Security check passed. BidPilot carries on.")
+        except Exception:
+            pass
+        return True
+
+    def _carry_on(self, bot):
+        """After a pause that cleared by itself: the project it stopped on goes first. BidPilot runs again if it was
+        running; if you had stopped it (and asked about one link), it stays stopped and only that link goes ahead."""
+        with self.lock:
+            for j in self.jobs:
+                j.pop("held", None)
+        if self.resume_after:
+            bot.set_paused(False)
+        else:
+            self.store.kv_set("pause_reason", "")
+            self.store.kv_set("pause_help", "")
+
+    def _watch_browser(self, bot):
+        """Paused because your browser was away: once BidPilot Connector checks in again, carry on."""
+        if not bot.paused or self.store.kv_get("pause_reason") != self.browser_reason:
+            self.browser_reason = "" if not bot.paused else self.browser_reason
+            return False
+        if not BRIDGE.connected():
+            return False
+        self.browser_reason = ""
+        self._carry_on(bot)
+        self.event("success", "Your browser is back. BidPilot carries on.")
