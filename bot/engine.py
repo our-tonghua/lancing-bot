@@ -1998,3 +1998,103 @@ class Runner(threading.Thread):
         self.browser_reason = ""
         self._carry_on(bot)
         self.event("success", "Your browser is back. BidPilot carries on.")
+        try:
+            bot.tg.send("✅ Your browser is back. BidPilot carries on.")
+        except Exception:
+            pass
+        return True
+
+    def _count_error(self, e):
+        self.errors_in_row += 1
+        bot = self.bot
+        if bot is None:
+            return
+        sf = bot.cfg.safety
+        limit = int(sf.get("max_errors_in_row") or 0)
+        if sf.get("auto_pause", True) and limit and self.errors_in_row >= limit and not bot.paused:
+            reason = f"{self.errors_in_row} errors in a row (last: {str(e)[:160]})"
+            bot.pause(reason, "Check the Log page, then press Start.")
+            self.event("error", f"Paused after {reason}. Check the Log, then press Start.")
+            bot.tg.send(f"⛔ BidPilot paused after {reason}. Check the Log page, then press Start.")
+            self.errors_in_row = 0
+
+    def _housekeeping(self, bot):
+        """Things that don't need the browser and run even while paused."""
+        try:
+            extra = []
+            if self.feed and bot.cfg.job_feed.get("enabled"):
+                st = self.feed.snapshot().get("state")
+                extra.append("Job feed: " + ("listening" if st == "listening" else f"not listening ({st})"))
+            bot.send_digest(extra)
+            bot.win_reminders()
+            bot.no_reply_check()
+        except Exception as e:
+            log.warning("Housekeeping failed: %s", e)
+        failed = float(self.store.kv_get("plan_failed_at", "0") or 0)
+        if time.time() - failed > 3600:   # after a failure (bad key, network), wait an hour before trying again
+            try:
+                bot.make_plan()
+            except Exception as e:
+                self.store.kv_set("plan_failed_at", time.time())
+                log.warning("Couldn't make the connects plan: %s", e)
+        fc = bot.cfg.platforms.get("freelancer") or {}
+        if fc.get("enabled") and bot.cfg.freelancer_token and time.time() >= self.next_awards:
+            self.next_awards = time.time() + 1800
+            try:
+                bot.freelancer_awards()
+            except Exception as e:
+                log.warning("Freelancer.com award check failed: %s", e)
+
+    def step(self):
+        self._process_commands()
+        if self.reload_needed.is_set():
+            self.reload_needed.clear()
+            self._load()
+        bot = self.bot
+        if bot is None:
+            return
+        now = time.time()
+        if now >= self.next_tg:
+            self.next_tg = now + 10
+            bot.poll_telegram()
+        if now >= self.next_house:
+            self.next_house = now + 300
+            self._housekeeping(bot)
+        manual = self._next_job(manual_only=True)
+        if manual:
+            return self._do_job(manual)
+        if not self.is_running() or self.error:
+            if self.hold_window and not self.error and self._watch_check(bot):
+                return                           # passed: the next round carries on, in the same window
+            if self.browser_reason and not self.error and self._watch_browser(bot):
+                return
+            if bot._wk is not None and self._login_wk is None and not self.hold_window:
+                bot.close_browser()
+            self.busy = ""
+            return
+        self.hold_window = False                 # running again: the window is BidPilot's own once more
+        if not bot.in_active_hours():
+            self.busy = "Outside active hours"
+            return
+        ar = bot.cfg.auto_reply
+        if ar.get("mode", "auto") != "off":
+            if self.store.replies_due(now):
+                self.busy = "Sending a reply to a client"
+                try:
+                    bot.send_due_replies()
+                finally:
+                    self.busy = ""
+                return
+            if now >= self.next_inbox:
+                self.busy = "Checking client messages"
+                self.next_inbox = time.time() + 60 * float(ar.get("check_minutes", 5) or 5) * random.uniform(0.85, 1.15)
+                try:
+                    bot.reply_cycle()
+                    if bot.reply_backlog:
+                        self.next_inbox = time.time() + 60
+                finally:
+                    self.busy = ""
+                return
+            if bot.cfg.follow_ups.get("mode", "off") != "off" and now >= self.next_followups:
+                self.next_followups = time.time() + 1800
+                self.busy = "Looking for conversations to follow up"
