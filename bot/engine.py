@@ -2098,3 +2098,103 @@ class Runner(threading.Thread):
             if bot.cfg.follow_ups.get("mode", "off") != "off" and now >= self.next_followups:
                 self.next_followups = time.time() + 1800
                 self.busy = "Looking for conversations to follow up"
+                try:
+                    bot.follow_up_cycle()
+                finally:
+                    self.busy = ""
+                return
+        job = self._next_job()
+        if job:
+            return self._do_job(job)
+        plats = bot.cfg.platforms
+        cc = bot.cfg.connects
+        if cc.get("enabled", True) and cc.get("read_from_workana", True) and (plats.get("workana") or {}).get("enabled", True) \
+                and now >= self.next_survey:
+            self.next_survey = time.time() + 3600 * max(1.0, float(cc.get("read_every_hours") or 6))
+            self.busy = "Reading your connects on Workana"
+            try:
+                bot.survey_account()
+            finally:
+                self.busy = ""
+            return
+        if bot.cfg.search_enabled and bot.cfg.search_urls and (plats.get("workana") or {}).get("enabled", True) \
+                and now >= self.next_search:
+            self.busy = "Checking your Workana searches"
+            self.next_search = time.time() + 60 * bot.cfg.lim("poll_minutes", 20) * random.uniform(0.8, 1.2)
+            try:
+                for slug, url in bot.search_new():
+                    self.enqueue_job({"slug": slug, "url": url, "source": "search"})
+            finally:
+                self.busy = ""
+            return
+        fc = plats.get("freelancer") or {}
+        if fc.get("enabled") and bot.cfg.freelancer_token and now >= self.next_freelancer:
+            self.busy = "Checking Freelancer.com"
+            self.next_freelancer = time.time() + 60 * max(5, float(fc.get("check_minutes") or 10)) * random.uniform(0.9, 1.1)
+            try:
+                for p in bot.freelancer_new():
+                    self.enqueue_job({"slug": p["slug"], "url": p["url"], "source": "freelancer",
+                                      "platform": "freelancer", "data": p, "posted": p.get("posted")})
+                self.errors_in_row = 0
+            except FreelancerError as e:
+                self.event("error", f"Freelancer.com: {e}")
+                self._count_error(e)
+            finally:
+                self.busy = ""
+            return
+        nf = plats.get("freelas99") or {}
+        if nf.get("enabled") and nf.get("search_urls") and now >= self.next_freelas99:
+            self.busy = "Checking your 99Freelas searches"
+            self.next_freelas99 = time.time() + 60 * max(5, float(nf.get("check_minutes") or 20)) * random.uniform(0.85, 1.15)
+            try:
+                for slug, url in bot.search_new(nf["search_urls"], FREELAS99):
+                    self.enqueue_job({"slug": slug, "url": url, "source": "freelas99", "platform": "freelas99"})
+            except NotLoggedIn:
+                self.site_login["freelas99"] = "needed"
+                self.event("error", "99Freelas asked to log in. Log in from Sources; Workana keeps working.")
+                self.next_freelas99 = time.time() + 3600
+            finally:
+                self.busy = ""
+            return
+        if now >= self.next_messages:
+            self.busy = "Checking Workana messages"
+            bot.check_messages()
+            bot.save_session()
+            self.next_messages = time.time() + 60 * bot.cfg.lim("poll_minutes", 20)
+        if bot._wk is not None and getattr(bot._wk, "yours", False):
+            bot._wk.done()                       # your browser: BidPilot's tab closes between jobs
+        self.busy = "Waiting for new jobs"
+
+    def _next_job(self, manual_only=False):
+        with self.lock:
+            for i, j in enumerate(self.jobs):
+                if not manual_only or (j.get("source") == "manual" and not j.get("held")):
+                    del self.jobs[i]
+                    return j
+        return None
+
+    def _do_job(self, job):
+        slug, url = job["slug"], job["url"]
+        platform = job.get("platform") or "workana"
+        row = self.store.by_slug(slug)
+        if row and row["status"] != "queued" and not job.get("force"):
+            return
+        plat = (self.cfg.platforms.get(platform) or {}) if self.cfg else {}
+        if row and not plat.get("enabled", platform == "workana") and job.get("source") != "manual":
+            self.store.update(row["id"], status="skipped", note=f"{NAMES.get(platform, platform)} is off in Sources.")
+            return
+        hours = float(self.cfg.job_feed.get("catch_up_hours", 3) or 0)
+        posted = job.get("posted")
+        if job.get("source") == "telegram" and hours and posted:
+            try:
+                age = datetime.now(timezone.utc) - datetime.fromisoformat(posted)
+                if age > timedelta(hours=hours):
+                    self.store.update(row["id"], status="skipped", note=f"Too old (posted {int(age.total_seconds() // 3600)} h ago).")
+                    return
+            except ValueError:
+                pass
+        self.busy = f"Checking: {(row or {}).get('title') or slug}"
+        self.current = slug
+        try:
+            self.bot.handle_project(slug, url, source=job.get("source", "manual"), feed_text=job.get("text"),
+                                    dry_run=job.get("dry_run", False), platform=platform, data=job.get("data"),
