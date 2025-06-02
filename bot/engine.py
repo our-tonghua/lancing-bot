@@ -2198,3 +2198,103 @@ class Runner(threading.Thread):
         try:
             self.bot.handle_project(slug, url, source=job.get("source", "manual"), feed_text=job.get("text"),
                                     dry_run=job.get("dry_run", False), platform=platform, data=job.get("data"),
+                                    posted=job.get("posted"), write=job.get("write", False))
+            after = self.store.by_slug(slug) or {}
+            if after.get("status") in ("dry-run", "awaiting", "submitted") and platform == "workana":
+                self.workana_login = "ok"  # the proposal form opened, so the login works
+            self.errors_in_row = 0
+        except NotLoggedIn:
+            if platform != "workana":   # another site's login doesn't stop Workana
+                self.site_login[platform] = "needed"
+                if row:
+                    self.store.update(row["id"], status="error",
+                                      note=f"{NAMES.get(platform, platform)} asked to log in. Log in from Sources, "
+                                           "then press Check again.")
+                self.event("error", f"{NAMES.get(platform, platform)} asked to log in. Log in from Sources.",
+                           row and row["id"], url)
+                return
+            with self.lock:
+                # it waits until you're logged in: a link you asked about would otherwise be tried again and again
+                self.jobs.appendleft({**job, "held": True})
+            raise
+        except AttentionNeeded:
+            with self.lock:
+                # it waits for Start: links you check by hand run even while paused, and retrying this one would
+                # hit the same check again and again (and pull the window away while you pass it)
+                self.jobs.appendleft({**job, "held": True})
+            raise
+        except (Exception, SystemExit) as e:
+            log.exception("Project %s failed", url)
+            if row:
+                self.store.update(row["id"], status="error", note=str(e))
+            self.event("error", f"Error on {url}: {e}", row and row["id"], url)
+            self._count_error(e)
+        finally:
+            self.busy = ""
+            self.current = ""
+
+    def _login_needed(self, e=None):
+        running = self.bot is not None and not self.bot.paused
+        self.login_resume = running or (self.login_resume and self.workana_login == "needed")
+        self.workana_login = "needed"
+        if self.bot and not self.bot.paused:
+            self.bot.set_paused(True)
+        how = ("log in to Workana in your browser (BidPilot works there). BidPilot checks it again when you press "
+               "Start or connect a browser"
+               if self.cfg and self.cfg.browser_where == "yours" else
+               "log in on your computer and copy session.enc into the data folder (see README, Docker)"
+               if IN_DOCKER else "log in from the dashboard (or python -m bot login)")
+        self.event("error", f"Workana login needed: {how}. The bot is paused until then.")
+        if self.bot:
+            self.bot.tg.send("⛔ Workana asked to log in. The bot is paused until you log in again"
+                             + (": log in to Workana in your browser, then press Start (or send /resume)."
+                                if self.cfg and self.cfg.browser_where == "yours" else "."))
+
+    def _login_ok(self):
+        self.workana_login = "ok"
+
+    def _set_busy(self, label):
+        self.busy = label
+
+    def _pause_changed(self, paused):
+        """BidPilot runs again (Start, /resume, or a pause that cleared by itself): if Workana asked to log in, it
+        first checks the login in your browser."""
+        if not paused and self.workana_login == "needed" and self.cfg and self.cfg.browser_where == "yours":
+            self.cmds.put(("probe_login",))
+
+    def _probe_login(self):
+        """Is Workana logged in, in your browser? BidPilot opens your Workana inbox in a background tab there. It runs
+        when you connect a browser, and before BidPilot carries on after Workana asked to log in."""
+        bot = self.bot
+        if bot is None or not self.cfg or self.cfg.browser_where != "yours":
+            return
+        self.busy = "Checking the Workana login in your browser"
+        try:
+            ok = bot.wk.is_logged_in(self.cfg.inbox_url)
+        except BrowserAway:
+            return                     # your browser isn't there: BidPilot checks when it is
+        finally:
+            self.busy = ""
+            try:
+                if bot._wk is not None and getattr(bot._wk, "yours", False):
+                    bot._wk.done()     # (its tab closes)
+            except Exception:
+                pass
+        if not ok:
+            self._login_needed()
+            return
+        was, self.workana_login = self.workana_login, "ok"
+        if was != "needed":
+            return
+        go_on = self.login_resume and bot.paused and not self.store.kv_get("pause_reason")
+        self.login_resume = False
+        if go_on:
+            bot.set_paused(False)
+        text = "Workana is logged in, in your browser." + (" BidPilot carries on." if go_on else "")
+        self.event("success", text)
+        try:
+            bot.tg.send("✅ " + text)
+        except Exception:
+            pass
+
+    def _process_commands(self):
