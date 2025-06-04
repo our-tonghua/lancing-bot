@@ -2298,3 +2298,103 @@ class Runner(threading.Thread):
             pass
 
     def _process_commands(self):
+        while True:
+            try:
+                cmd = self.cmds.get_nowait()
+            except queue.Empty:
+                return
+            name = cmd[0]
+            try:
+                if name == "start":
+                    self.halt.clear()
+                    if self.feed and self.cfg and self.cfg.job_feed.get("enabled") and \
+                            self.feed.snapshot().get("state") != "listening":
+                        self.feed.restart()  # retry the job feed, e.g. after connecting Telegram
+                    if self.bot:
+                        self.bot.set_paused(False)
+                        self.next_messages = min(self.next_messages, time.time() + 30)
+                        self.event("info", "Bot started.")
+                elif name == "stop":
+                    self.halt.clear()
+                    self.login_resume = False
+                    if self.bot:
+                        self.bot.set_paused(True)
+                        self.event("info", "Bot stopped.")
+                elif name == "probe_login":
+                    self._probe_login()
+                elif name == "check_now":
+                    self.next_search = 0
+                    self.next_messages = 0
+                    self.next_freelancer = 0
+                    self.next_freelas99 = 0
+                    if self.feed:
+                        self.feed.restart()
+                elif name == "mark_hired":
+                    p = self.store.get(cmd[1])
+                    if p and self.bot and not self.store.win_by_pid(p["id"]):
+                        self.busy = "Planning the project you won"
+                        try:
+                            self.store.set_outcome(p["slug"], "hired")
+                            conv = self.store.conversation_for_slug(p["slug"])
+                            thread = ""
+                            if conv and (p.get("platform") or "workana") == "workana":
+                                try:
+                                    thread, _ = self.bot.wk.read_thread(conv)
+                                except NotLoggedIn:
+                                    raise
+                                except Exception as e:
+                                    log.warning("Couldn't read the conversation: %s", e)
+                            self.bot.on_hired(p["id"], conv, thread, {"project": p.get("title")})
+                        finally:
+                            self.busy = ""
+                elif name == "survey_now":
+                    if self.bot:
+                        self.busy = "Reading your connects on Workana"
+                        try:
+                            got = self.bot.survey_account()
+                            if got:
+                                self.event("success", "Connects read from Workana.")
+                        finally:
+                            self.busy = ""
+                elif name == "profile_import":
+                    if self.bot:
+                        self.busy = "Reading your Workana profile"
+                        status = {"state": "done"}
+                        try:
+                            self.bot.import_workana_profile(cmd[1] if len(cmd) > 1 else "")
+                        except NotLoggedIn:
+                            status = {"state": "error", "error": "Workana asked to log in. Log in again from Job "
+                                                                 "sources, then try again."}
+                            raise
+                        except AttentionNeeded:
+                            status = {"state": "error", "error": "Workana showed a security check. Pass it (see "
+                                                                 "Today), then try again."}
+                            raise
+                        except Exception as e:
+                            log.warning("Profile import failed: %s", e)
+                            status = {"state": "error", "error": str(e)[:300]}
+                            self.event("error", f"Couldn't read your Workana profile: {str(e)[:200]}")
+                        finally:
+                            self.busy = ""
+                            self.store.kv_set("profile_import", json.dumps(status))
+                elif name == "login_check":
+                    # your browser's Workana login (from BidPilot Connector): BidPilot tries it in its own browser.
+                    # Done here, between jobs, so a job's browser can't save over it. If Workana doesn't take it,
+                    # BidPilot goes back to the login it had, so a failed try changes nothing.
+                    code = cmd[1] if len(cmd) > 1 else ""
+                    cookies = cmd[2] if len(cmd) > 2 else []
+                    before, replaced, result = None, False, "error"
+                    try:
+                        if self.bot:
+                            self.busy = "Checking the Workana login from your browser"
+                            self.hold_window = False
+                            self.bot.close_browser(save=True)    # BidPilot's own login, as it is right now
+                            before = self.vault.load_session()
+                            self.vault.save_session(with_browser_login(before, cookies))
+                            replaced = True
+                            ok = self.bot.wk.is_logged_in(self.cfg.inbox_url)
+                            result = "ok" if ok else "needed"
+                            if ok:
+                                self.workana_login = "ok"
+                                self.bot.save_session()
+                                self.event("success", "Workana login from your browser saved (encrypted).")
