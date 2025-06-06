@@ -2398,3 +2398,103 @@ class Runner(threading.Thread):
                                 self.workana_login = "ok"
                                 self.bot.save_session()
                                 self.event("success", "Workana login from your browser saved (encrypted).")
+                            else:
+                                self.event("error", "Workana didn't accept the login from your browser, so BidPilot "
+                                                    "kept the login it had. Log in to Workana in your browser and send "
+                                                    "it again, or log in in BidPilot's window.")
+                    except AttentionNeeded:
+                        result = "check"     # the new login stays: it may work once you pass the check
+                        raise
+                    finally:
+                        self.busy = ""
+                        if replaced and result not in ("ok", "check"):
+                            self._restore_login(before)
+                        self.login_checks[code] = result
+                elif name == "plan_now":
+                    if self.bot:
+                        self.busy = "Planning how to use your connects"
+                        try:
+                            if self.bot.make_plan(force=True):
+                                self.event("success", "New connects plan ready.")
+                        finally:
+                            self.busy = ""
+                elif name == "digest_now":
+                    if self.bot:
+                        if self.bot.tg.enabled:
+                            self.bot.send_digest(force=True)
+                            self.event("info", "Morning summary sent to Telegram.")
+                        else:
+                            self.event("warn", "Connect a Telegram alert bot (Settings, Alerts) to get the summary.")
+                elif name == "approve":
+                    self.halt.clear()
+                    pid, values = cmd[1], cmd[2]
+                    self.busy = "Sending a proposal"
+                    try:
+                        ok, _ = self.bot.approve(pid, values)
+                        if ok:
+                            self.workana_login = "ok"
+                    finally:
+                        self.busy = ""
+                elif name == "reply_send":
+                    rid, text = cmd[1], cmd[2]
+                    self.busy = "Sending a reply to a client"
+                    try:
+                        ok, msg = self.bot.send_reply(rid, text)
+                        if not ok:
+                            self.event("warn", msg)
+                    finally:
+                        self.busy = ""
+                elif name == "reply_preview":
+                    self.busy = "Previewing replies (nothing is sent)"
+                    try:
+                        res = self.bot.reply_cycle(preview=True, limit=cmd[1] if len(cmd) > 1 else 3)
+                        n = sum(1 for x in res if x.get("action") == "preview")
+                        self.event("info", f"Previewed replies for {n} conversation(s). Nothing was sent.")
+                    finally:
+                        self.busy = ""
+                elif name == "reply_check_now":
+                    self.next_inbox = 0
+                elif name == "login_start":
+                    self._login_start(cmd[1] if len(cmd) > 1 else "workana")
+                elif name == "login_done":
+                    self._login_done()
+                elif name == "workana_logout":
+                    if self.bot:
+                        self.bot.close_browser()
+                    self.vault.clear_session()
+                    self.workana_login = "needed"
+                    self.event("info", "Logged out of Workana (saved login deleted).")
+            except NotLoggedIn as e:
+                self._login_needed(e)
+            except AttentionNeeded as e:
+                self._attention(e)
+            except (Exception, SystemExit) as e:
+                log.exception("Command %s failed", name)
+                self.event("error", f"{name} failed: {e}")
+
+    # ---------- Workana login in a visible window ----------
+    def _login_start(self, site_key="workana"):
+        if self._login_wk is not None:
+            return
+        if IN_DOCKER:
+            self.event("error", "Docker has no screen for a login window. Log in on your computer "
+                                "(python -m bot ui), then copy vault.json and session.enc into the data folder.")
+            return
+        site = SITES.get(site_key, WORKANA)
+        self.hold_window = False
+        if self.bot:
+            self.bot.close_browser()
+        self._login_wk = Workana(self.cfg, self.vault.load_session(), pw=self._playwright(), headless=False)
+        self._login_site = site.key
+        self._login_wk.page.goto(site.login_url)
+        self.event("info", f"A browser window opened: log in to {site.name} there, then click “I've logged in”.")
+
+    def _login_done(self):
+        if self._login_wk is None:
+            return
+        site = SITES.get(self._login_site or "workana", WORKANA)
+        ok = keep = False
+        try:
+            state = self._login_wk.session_state()   # one saved session holds the cookies of every site
+            self.vault.save_session(state)
+            if site.key == "workana":
