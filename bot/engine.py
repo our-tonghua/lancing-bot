@@ -2498,3 +2498,96 @@ class Runner(threading.Thread):
             state = self._login_wk.session_state()   # one saved session holds the cookies of every site
             self.vault.save_session(state)
             if site.key == "workana":
+                try:
+                    ok = self._login_wk.is_logged_in(self.cfg.inbox_url)
+                except AttentionNeeded:
+                    keep = True                       # the window stays open so you can pass the check in it
+                    self.event("warn", "Workana is showing a security check in the login window. Pass it there "
+                                       "(you should end up on your inbox), then click “I've logged in” again.")
+                    return
+                if ok:
+                    self.vault.save_session(self._login_wk.session_state())
+            else:
+                ok = True
+        finally:
+            if not keep:
+                self._login_wk.close()
+                self._login_wk = None
+                self._login_site = None
+        if site.key == "workana":
+            self.workana_login = "ok" if ok else "needed"
+            self.event("success" if ok else "error",
+                       "Workana login saved (encrypted)." if ok else "Workana still shows the login page. Try again.")
+        else:
+            self.site_login[site.key] = "saved"
+            self.event("success", f"{site.name} login saved (encrypted).")
+
+    def _close_all(self):
+        if self.bot:
+            self.bot.close_browser()
+        if self._login_wk:
+            self._login_wk.close()
+            self._login_wk = None
+        if self._pw:
+            self._pw.stop()
+            self._pw = None
+
+    def shutdown(self):
+        self.shutdown_event.set()
+        self.halt.set()
+
+    # ---------- one-off run (CLI "once") ----------
+    def run_once(self):
+        if self.feed:
+            self.feed.poll_now()
+        if self.cfg.search_enabled:
+            for slug, url in self.bot.search_new():
+                self.enqueue_job({"slug": slug, "url": url, "source": "search"})
+        fc = self.cfg.platforms.get("freelancer") or {}
+        if fc.get("enabled") and self.cfg.freelancer_token:
+            for p in self.bot.freelancer_new():
+                self.enqueue_job({"slug": p["slug"], "url": p["url"], "source": "freelancer",
+                                  "platform": "freelancer", "data": p, "posted": p.get("posted")})
+        while True:
+            job = self._next_job()
+            if not job:
+                break
+            self._do_job(job)
+        self.bot.check_messages()
+        self._close_all()
+
+
+def start_feed(runner):
+    """Connect the Telegram job feed to the runner (jobs go into the runner's queue)."""
+    from .feed import FeedService
+    feed = FeedService(runner.vault, runner.store, lambda: runner.cfg.job_feed if runner.cfg else {},
+                       runner.enqueue_job, runner.event)
+    runner.feed = feed
+    if runner.cfg and runner.cfg.job_feed.get("enabled"):
+        feed.restart()
+    return feed
+
+
+def instance_lock(port=47831):
+    """Only one copy of the bot may use the browser and the Workana login at a time."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", port))
+    except OSError:
+        raise SystemExit("BidPilot is already running (another terminal or the web interface). Stop it first.")
+    return s
+
+
+class RingLog(logging.Handler):
+    """Keeps the last log lines for the Logs page."""
+
+    def __init__(self, size=500):
+        super().__init__()
+        self.lines = collections.deque(maxlen=size)
+        self.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s", "%H:%M:%S"))
+
+    def emit(self, record):
+        try:
+            self.lines.append(self.format(record))
+        except Exception:
+            pass
