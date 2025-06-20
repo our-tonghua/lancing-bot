@@ -98,3 +98,103 @@ def enroll_totp():
             return secret
         print("That code doesn't match. Use the newest code, and check your phone's clock is automatic.")
     raise SystemExit("2FA setup cancelled. Nothing was saved.")
+
+
+def show_recovery_codes(codes):
+    print("\nRecovery codes. Each one works ONCE instead of a 2FA code, if you lose your phone.")
+    print("Store them in a password manager or on paper. They won't be shown again.\n")
+    for c in codes:
+        print("    " + c)
+    input("\nPress Enter once you've saved them (the screen will be cleared)... ")
+    clear_screen()
+
+
+def ask_key(name, label):
+    while True:
+        hint = KEY_HINTS.get(name)
+        value = getpass.getpass(f"{label}{' (' + hint + ')' if hint else ''}. Typing is hidden; Enter to skip: ").strip()
+        if not value:
+            return ""
+        check = CHECKS.get(name)
+        if check and not check[0](value):
+            print(check[1] + ".")
+            if not ask_yes("Save it anyway?"):
+                continue
+        return value
+
+
+def ask_2fa(vault: Vault):
+    for _ in range(MAX_TRIES):
+        code = input("2FA code from your authenticator app (or a recovery code): ")
+        ok, msg = vault.check_2fa(code)
+        if msg:
+            print(msg)
+        if ok:
+            return
+        time.sleep(1)
+    raise SystemExit("Too many wrong codes.")
+
+
+# ---------- flows ----------
+def setup():
+    if Vault.exists():
+        raise SystemExit("A vault already exists. Use `python -m bot keys` to change keys or security settings.\n"
+                         "To start over completely, delete vault.json and session.enc first.")
+    clear_screen()
+    print("Workana bot setup\n=================\n"
+          "Your keys, tokens and Workana login will be stored encrypted, unlocked by a master password,\n"
+          "with 2FA from an authenticator app for managing keys and for any new computer.\n")
+    print("Step 1 of 3: master password\n")
+    password = new_password()
+    print("\nStep 2 of 3: two-factor authentication")
+    totp_secret = enroll_totp()
+    codes = new_recovery_codes()
+    print("Creating the encrypted vault...")
+    vault = Vault.create(password, totp_secret, codes)
+    show_recovery_codes(codes)
+
+    print("Step 3 of 3: keys and tokens. Skip any you don't have yet; add them later with "
+          "`python -m bot keys`.\n")
+    for name, label in KNOWN_KEYS.items():
+        if name in SITE_TOKENS:   # only for other sites: added later, when you turn them on
+            continue
+        value = ask_key(name, label)
+        if value:
+            vault.set_secret(name, value)
+    if ask_yes("\nTrust this computer, so the bot starts here with just your password?", True):
+        vault.trust_this_device()
+    print("\nDone. Next: `python -m bot login` to log in to Workana.")
+
+
+def unlock(purpose="run") -> Vault:
+    """purpose='run': password, plus 2FA on an untrusted computer (or always, if that setting is on).
+    purpose='manage': password and 2FA every time."""
+    if not Vault.exists():
+        raise SystemExit("No vault yet. Run first: python -m bot setup")
+    vault = None
+    for attempt in range(MAX_TRIES):
+        try:
+            vault = Vault.unlock(getpass.getpass("Master password: "))
+            break
+        except WrongPassword:
+            print("Wrong password.")
+            time.sleep(1 + attempt)
+    if vault is None:
+        raise SystemExit("Too many wrong passwords.")
+
+    trusted = vault.is_trusted_device()
+    if purpose == "manage" or not trusted or vault.data["settings"].get("require_2fa_every_start"):
+        if not trusted:
+            print("This computer isn't trusted yet, so a 2FA code is needed.")
+        ask_2fa(vault)
+        if not trusted and ask_yes("Trust this computer, so next time only the password is needed here?"):
+            vault.trust_this_device()
+            trusted = True
+    if trusted:
+        vault.touch_device()
+    return vault
+
+
+def _pick_key(vault, allow_new=False):
+    names = list(KNOWN_KEYS) + [n for n in vault.secrets if n not in KNOWN_KEYS]
+    for i, n in enumerate(names, 1):
