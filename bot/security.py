@@ -198,3 +198,109 @@ def unlock(purpose="run") -> Vault:
 def _pick_key(vault, allow_new=False):
     names = list(KNOWN_KEYS) + [n for n in vault.secrets if n not in KNOWN_KEYS]
     for i, n in enumerate(names, 1):
+        print(f"  {i}. {KNOWN_KEYS.get(n, n):<48} {mask(vault.secrets.get(n, ''))}")
+    if allow_new:
+        print(f"  {len(names) + 1}. Another key (you name it)")
+    a = input("Number (Enter to cancel): ").strip()
+    if not a.isdigit():
+        return None
+    i = int(a)
+    if 1 <= i <= len(names):
+        return names[i - 1]
+    if allow_new and i == len(names) + 1:
+        name = re.sub(r"[^a-z0-9_]", "_", input("Name for the key (e.g. openai_api_key): ").strip().lower())
+        return name or None
+    return None
+
+
+def keys_menu():
+    vault = unlock("manage")
+    last = time.time()
+    while True:
+        s = vault.data["settings"]
+        print(f"""
+Keys and security
+  1. List keys and tokens
+  2. Show a key
+  3. Add or change a key
+  4. Delete a key
+  5. Change master password
+  6. Move 2FA to a new phone / authenticator
+  7. New recovery codes ({len(vault.data['recovery_hashes'])} left)
+  8. Trusted computers ({len(vault.data['trusted_devices'])})
+  9. Require 2FA on every start: {'ON' if s.get('require_2fa_every_start') else 'off (only on new computers)'}
+ 10. Log out of Workana (delete the saved login)
+  0. Exit""")
+        choice = input("Choose: ").strip()
+        if time.time() - last > IDLE_LOCK_SECONDS:
+            raise SystemExit("Locked after 10 minutes without activity. Run `python -m bot keys` again.")
+        last = time.time()
+
+        if choice in ("0", "q", ""):
+            return
+        if choice == "1":
+            for n in list(KNOWN_KEYS) + [n for n in vault.secrets if n not in KNOWN_KEYS]:
+                print(f"  {KNOWN_KEYS.get(n, n):<48} {mask(vault.secrets.get(n, ''))}")
+        elif choice == "2":
+            name = _pick_key(vault)
+            if name and vault.secrets.get(name):
+                print(f"\n{name}: {vault.secrets[name]}\n(Clear your terminal when you're done.)")
+            elif name:
+                print("That key isn't set.")
+        elif choice == "3":
+            name = _pick_key(vault, allow_new=True)
+            if name:
+                value = ask_key(name, KNOWN_KEYS.get(name, name))
+                if value:
+                    vault.set_secret(name, value)
+                    print("Saved. Restart the bot if it's running so it uses the new value.")
+        elif choice == "4":
+            name = _pick_key(vault)
+            if name and name in vault.secrets and ask_yes(f"Delete {name}?"):
+                vault.delete_secret(name)
+                print("Deleted.")
+        elif choice == "5":
+            try:
+                check = Vault.unlock(getpass.getpass("Current master password: "))
+            except WrongPassword:
+                print("Wrong password.")
+                continue
+            if not check.same_key(vault):
+                print("That password opens a different vault.")
+                continue
+            vault.change_password(new_password())
+            print("Master password changed.")
+        elif choice == "6":
+            print("Set up the new authenticator. The old one stops working once this succeeds.")
+            vault.set_totp(enroll_totp())
+            if ask_yes("Also create new recovery codes?", True):
+                codes = new_recovery_codes()
+                vault.set_recovery_codes(codes)
+                show_recovery_codes(codes)
+        elif choice == "7":
+            if ask_yes("Create 8 new recovery codes? The old ones stop working."):
+                codes = new_recovery_codes()
+                vault.set_recovery_codes(codes)
+                show_recovery_codes(codes)
+        elif choice == "8":
+            mine = vault.this_device_id()
+            devices = vault.data["trusted_devices"]
+            if not devices:
+                print("No trusted computers. Every start needs a 2FA code.")
+            for i, d in enumerate(devices, 1):
+                here = "  <- this computer" if d["id"] == mine else ""
+                print(f"  {i}. {d['name']}  added {d['added'][:10]}, last used {d['last_used'][:16]}{here}")
+            a = input("Number to remove (Enter to keep all): ").strip()
+            if a.isdigit() and 1 <= int(a) <= len(devices):
+                vault.remove_device(devices[int(a) - 1]["id"])
+                print("Removed. That computer will need a 2FA code next time.")
+        elif choice == "9":
+            on = not s.get("require_2fa_every_start")
+            vault.set_setting("require_2fa_every_start", on)
+            print("2FA will be asked on every start." if on else "2FA will only be asked on new computers.")
+        elif choice == "10":
+            if ask_yes("Delete the saved Workana login? You'll need `python -m bot login` again."):
+                vault.clear_session()
+                print("Workana login deleted.")
+        else:
+            print("Choose a number from the list.")
