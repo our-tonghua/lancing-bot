@@ -98,3 +98,103 @@ def _write_private(path: Path, text: str):
     os.replace(tmp, path)
 
 
+def _now():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _sha256(s: str) -> str:
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+
+def normalize_recovery(code: str) -> str:
+    return "".join(ch for ch in code.lower() if ch.isalnum())
+
+
+def new_recovery_codes(n=8):
+    out = []
+    for _ in range(n):
+        raw = "".join(secrets.choice(RECOVERY_ALPHABET) for _ in range(10))
+        out.append(f"{raw[:5]}-{raw[5:]}")
+    return out
+
+
+# ---------- this computer's identity (outside the project folder, so copying the folder
+# ---------- to another computer does not copy the trust) ----------
+def device_file() -> Path:
+    if os.name == "nt":
+        base = Path(os.environ.get("APPDATA") or Path.home())
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / "workana-bot" / "device.json"
+
+
+def _read_device():
+    try:
+        d = json.loads(device_file().read_text(encoding="utf-8"))
+        return d if d.get("id") and d.get("secret") else None
+    except Exception:
+        return None
+
+
+class Vault:
+    def __init__(self, data_key: bytes, header: dict, data: dict):
+        self._dk = data_key
+        self._header = header
+        self.data = data
+        self._lock = threading.RLock()  # the web interface and the bot share one vault
+
+    # ---------- open / create ----------
+    @staticmethod
+    def exists():
+        return VAULT_PATH.exists()
+
+    @staticmethod
+    def _read_header():
+        header = json.loads(VAULT_PATH.read_text(encoding="utf-8"))
+        if header.get("version") != VERSION:
+            raise SystemExit(f"vault.json has an unsupported version: {header.get('version')}")
+        return header
+
+    @classmethod
+    def create(cls, password: str, totp_secret: str, recovery_codes):
+        dk = AESGCM.generate_key(bit_length=256)
+        kdf = {"name": "scrypt", **SCRYPT, "salt": _b64e(os.urandom(16))}
+        header = {"version": VERSION, "kdf": kdf, "wrapped_key": _seal(_derive(password, kdf), dk, AAD_KEY)}
+        data = {
+            "secrets": {},
+            "totp_secret": totp_secret,
+            "totp_last_step": 0,
+            "recovery_hashes": [_sha256(normalize_recovery(c)) for c in recovery_codes],
+            "trusted_devices": [],
+            "settings": {"require_2fa_every_start": False},
+            "created": _now(),
+        }
+        v = cls(dk, header, data)
+        v._write()
+        return v
+
+    @classmethod
+    def unlock(cls, password: str):
+        header = cls._read_header()
+        try:
+            dk = _open(_derive(password, header["kdf"]), header["wrapped_key"], AAD_KEY)
+        except InvalidTag:
+            raise WrongPassword()
+        try:
+            data = json.loads(_open(dk, header["data"], AAD_DATA))
+        except InvalidTag:
+            raise SystemExit("vault.json is damaged or was modified. Restore it from a backup or run setup again.")
+        return cls(dk, header, data)
+
+    def same_key(self, other: "Vault") -> bool:
+        return hmac.compare_digest(self._dk, other._dk)
+
+    # ---------- writing (always re-read first, so two running copies don't undo each other) ----------
+    def _reload(self):
+        if VAULT_PATH.exists():
+            self._header = self._read_header()
+            self.data = json.loads(_open(self._dk, self._header["data"], AAD_DATA))
+
+    def _write(self):
+        self._header["data"] = _seal(self._dk, json.dumps(self.data).encode("utf-8"), AAD_DATA)
+        _write_private(VAULT_PATH, json.dumps(self._header, indent=1))
