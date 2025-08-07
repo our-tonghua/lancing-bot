@@ -398,3 +398,203 @@ def login(req, body):
         raise ApiError(401, "Wrong password.")
     target = app.vault or v
     trusted = target.is_trusted_device()
+    msg = ""
+    if not trusted or target.data["settings"].get("require_2fa_every_start"):
+        code = (body.get("code") or "").strip()
+        if not code:
+            return {"need_2fa": True, "trusted": trusted}
+        ok, msg = target.check_2fa(code)
+        if not ok:
+            app.failed()
+            raise ApiError(401, msg or "Wrong code.", need_2fa=True)
+        if body.get("trust") and not trusted:
+            target.trust_this_device()
+    else:
+        target.touch_device()
+    app.succeeded()
+    app.on_unlocked(v)
+    req.set_session_cookie(app.new_session())
+    return {"ok": True, "message": msg}
+
+
+@route("POST", "/api/logout")
+def logout(req, body):
+    with req.app.lock:
+        req.app.sessions.pop(req.token, None)
+    req.clear_session_cookie()
+
+
+@route("POST", "/api/quit")
+def quit_app(req, body):
+    app = req.app
+
+    def _stop():
+        time.sleep(0.5)
+        app.shutdown()
+        app.server.shutdown()
+    threading.Thread(target=_stop, daemon=True).start()
+    return {"ok": True}
+
+
+@route("POST", "/api/unelevate")
+def unelevate(req, body):
+    req.sess["elevated_until"] = 0.0
+
+
+@route("POST", "/api/elevate")
+def elevate(req, body):
+    msg = req.app.check_code(body.get("code"))
+    req.sess["elevated_until"] = time.time() + ELEVATED_FOR
+    return {"ok": True, "message": msg, "seconds": ELEVATED_FOR}
+
+
+# ---------------------------------------------------------------- dashboard
+@route("GET", "/api/state")
+def state(req, body):
+    app = req.app
+    keys = app.vault.secrets
+    r = app.runner
+    feed_cfg = r.cfg.job_feed if r and r.cfg else {}
+    return {
+        "bot": r.snapshot() if r else {},
+        "today": app.store.today(),
+        "events": app.store.events(40),
+        "feed": {**(app.feed.snapshot() if app.feed else {"state": "off"}),
+                 "source": feed_cfg.get("source", ""), "enabled": bool(feed_cfg.get("enabled"))},
+        "keys": {k: bool(keys.get(k)) for k in KNOWN_KEYS},
+        "telegram_logged_in": bool(app.vault.get_private("telegram_session")),
+        "elevated_for": max(0, int(req.sess["elevated_until"] - time.time())),
+        "humanizer_enabled": bool(r and r.cfg and r.cfg.humanizer.get("enabled")),
+        "notify_chat_set": bool(r and r.cfg and r.cfg.tg_chat_id),
+        "board": app.store.board(),
+        "replies_needs": app.store.replies("needs", 30),
+        "reply_mode": (r.cfg.auto_reply.get("mode", "auto") if r and r.cfg else "off"),
+        "reply_langs": ({k: r.cfg.auto_reply.get(k) for k in ("my_languages", "reply_language", "main_language",
+                                                               "client_requests")} if r and r.cfg else {}),
+        "min_score": r.cfg.filters.get("min_score", 70) if r and r.cfg else 70,
+        "safety_level": r.cfg.filters.get("safety_level", 70) if r and r.cfg else 70,
+        "profile_ready": _profile_ready(app),
+        "connector_dir": str(ROOT / "connector"),
+        "wins": [_win_out(w) for w in app.store.wins("active")][:6],
+    }
+
+
+def _profile_ready(app):
+    p = data_file(load_raw(app.cfg_path).get("profile_file", "profile.md"))
+    text = p.read_text(encoding="utf-8") if p.exists() else ""
+    return "<!--" not in text and len(text.strip()) > 300
+
+
+def _detail(app, p):
+    ev = json.loads(p.get("evaluation") or "{}")
+    draft = json.loads(p["draft"]) if p.get("draft") else None
+    out = {k: p.get(k) for k in ("id", "slug", "url", "title", "score", "status", "note", "source", "created_at",
+                                 "updated_at", "outcome", "outcome_at", "sent_at", "category", "scam_risk", "pool")}
+    out["platform"] = p.get("platform") or "workana"
+    out["site"] = NAMES.get(out["platform"], out["platform"])
+    out["has_win"] = bool(app.store.win_by_pid(p["id"]))
+    out["evaluation"] = ev
+    out["feed_text"] = p.get("feed_text")
+    out["screenshots"] = {k: (DATA / "screenshots" / f"{p['id']}-{k}.png").exists() for k in ("filled", "after-send")}
+    if draft:
+        meta = {f["idx"]: f for f in draft.get("form_fields", [])}
+        fields = []
+        for v in draft["values"]:
+            f = meta.get(v["idx"], {})
+            kind = f.get("kind", "text")
+            display = v["value"]
+            if kind == "select":
+                display = next((o["text"] for o in f.get("options", []) if o["value"] == v["value"]), v["value"])
+            fields.append({"idx": v["idx"], "label": f.get("label") or f.get("name") or f"Field {v['idx']}",
+                           "kind": kind, "value": v["value"], "display": display, "editable": kind in EDITABLE,
+                           "is_message": v["idx"] == draft.get("message_idx")})
+        fields.sort(key=lambda x: (not x["is_message"], x["idx"]))
+        out["draft"] = {"fields": fields, "notes": draft.get("notes", ""), "price_usd": draft.get("price_usd"),
+                        "proposal_text": draft.get("proposal_text", ""), "quality": draft.get("quality") or {},
+                        "needs_review": draft.get("needs_review") or "",
+                        "flags": draft.get("flags") or [], "asked": bool(draft.get("asked")),
+                        "suggested_price_usd": draft.get("suggested_price_usd"),
+                        "portfolio_used": draft.get("portfolio_used") or []}
+    return out
+
+
+@route("GET", "/api/projects")
+def projects(req, body):
+    return {"projects": req.app.store.list(req.q("status") or None, req.q("q") or None,
+                                           min(int(req.q("limit", 50)), 200), int(req.q("offset", 0)))}
+
+
+@route("GET", r"/api/projects/(?P<pid>\d+)")
+def project(req, body):
+    p = req.app.store.get(int(req.params["pid"]))
+    if not p:
+        raise ApiError(404, "Not found.")
+    return _detail(req.app, p)
+
+
+@route("GET", "/api/review")
+def review(req, body):
+    st = req.app.store
+    rows = [r for r in st.list("matched", limit=100) if r["status"] in ("awaiting", "dry-run", "send-failed",
+                                                                          "cap-reached")]
+    items = [_detail(req.app, st.get(r["id"])) for r in rows]
+    items = [i for i in items if i.get("draft")]
+    order = {"awaiting": 0, "send-failed": 1, "cap-reached": 2, "dry-run": 3}
+    items.sort(key=lambda i: (order.get(i["status"], 9), -i["id"]))
+    return {"items": items}
+
+
+@route("GET", r"/api/projects/(?P<pid>\d+)/screenshot/(?P<kind>filled|after-send)")
+def screenshot(req, body):
+    path = DATA / "screenshots" / f"{int(req.params['pid'])}-{req.params['kind']}.png"
+    if not path.exists():
+        raise ApiError(404, "No screenshot.")
+    return Binary(path.read_bytes(), "image/png")
+
+
+@route("POST", r"/api/projects/(?P<pid>\d+)/send")
+def send(req, body):
+    pid = int(req.params["pid"])
+    p = req.app.store.get(pid)
+    if not p or not p.get("draft"):
+        raise ApiError(404, "No draft for this project.")
+    values = [{"idx": int(v["idx"]), "value": str(v["value"])} for v in body.get("values") or []]
+    req.app.store.update(pid, note="Sending…")
+    req.app.runner.command("approve", pid, values)
+    return {"ok": True}
+
+
+@route("POST", r"/api/projects/(?P<pid>\d+)/skip")
+def skip(req, body):
+    req.app.store.update(int(req.params["pid"]), status="skipped-by-you", note="Skipped by you.")
+
+
+@route("POST", r"/api/projects/(?P<pid>\d+)/retry")
+def retry(req, body):
+    p = req.app.store.get(int(req.params["pid"]))
+    if not p:
+        raise ApiError(404, "Not found.")
+    req.app.runner.enqueue_job({"slug": p["slug"], "url": p["url"], "source": "manual", "force": True,
+                                "dry_run": bool(body.get("dry_run")), "platform": p.get("platform") or "workana"})
+
+
+@route("POST", r"/api/projects/(?P<pid>\d+)/write")
+def write_proposal(req, body):
+    """You decided to apply: BidPilot writes the proposal whatever its checks say. It waits for you in Review
+    (BidPilot never sends it by itself), with the reasons it wouldn't have picked it."""
+    p = req.app.store.get(int(req.params["pid"]))
+    if not p:
+        raise ApiError(404, "Not found.")
+    if p["status"] == "submitted":
+        raise ApiError(400, "A proposal was already sent for this project.")
+    req.app.runner.enqueue_job({"slug": p["slug"], "url": p["url"], "source": "manual", "force": True, "write": True,
+                                "platform": p.get("platform") or "workana"})
+
+
+@route("POST", "/api/apply")
+def apply_link(req, body):
+    link = (body.get("url") or "").strip()
+    dry = bool(body.get("dry_run"))
+    write = bool(body.get("write"))         # "Write a proposal": whatever the checks say, and it waits for you
+    job = workana_job(link)
+    if job:
