@@ -598,3 +598,203 @@ def apply_link(req, body):
     write = bool(body.get("write"))         # "Write a proposal": whatever the checks say, and it waits for you
     job = workana_job(link)
     if job:
+        added = req.app.runner.enqueue_job({"slug": job[0], "url": job[1], "source": "manual", "force": True,
+                                            "dry_run": dry, "write": write})
+        return {"ok": True, "added": added}
+    other = detect_site(link)
+    if other:
+        added = req.app.runner.enqueue_job({"slug": other["slug"], "url": other["url"], "source": "manual",
+                                            "force": True, "dry_run": dry, "write": write, "platform": other["platform"]})
+        return {"ok": True, "added": added}
+    if re.search(r"freelancer\.[a-z.]+/projects/", link):
+        token = req.app.vault.secrets.get("freelancer_oauth_token")
+        if not token:
+            raise ApiError(400, "Add your Freelancer.com access token in Keys & security first.")
+        r = req.app.runner
+        fc = (r.cfg.platforms.get("freelancer") or {}) if r and r.cfg else {}
+        try:
+            p = FreelancerAPI(token, fc.get("api_base") or "https://www.freelancer.com/api").project_by_url(link)
+        except FreelancerError as e:
+            raise ApiError(400, str(e))
+        added = r.enqueue_job({"slug": p["slug"], "url": p["url"], "source": "manual", "force": True, "write": write,
+                               "dry_run": dry, "platform": "freelancer", "data": p, "posted": p.get("posted")})
+        return {"ok": True, "added": added}
+    raise ApiError(400, "Paste a project link from Workana, Freelancer.com or 99Freelas.")
+
+
+@route("POST", r"/api/projects/(?P<pid>\d+)/hired")
+def mark_hired(req, body):
+    p = req.app.store.get(int(req.params["pid"]))
+    if not p or p["status"] != "submitted":
+        raise ApiError(400, "Only a sent proposal can be marked as hired.")
+    req.app.runner.command("mark_hired", p["id"])
+
+
+# ---------------------------------------------------------------- results, won projects, portfolio
+@route("GET", "/api/results")
+def results_route(req, body):
+    r = req.app.runner
+    days = max(7, min(365, int(req.q("days", 90) or 90)))
+    tracking = bool(r and r.cfg and r.cfg.auto_reply.get("mode", "auto") != "off")
+    return compute_results(req.app.store, days, tracking)
+
+
+def _win_out(w):
+    out = dict(w)
+    try:
+        out["days_left"] = (date.fromisoformat(w.get("deadline") or "") - date.today()).days
+    except ValueError:
+        out["days_left"] = None
+    out["site"] = NAMES.get(w.get("platform") or "workana", w.get("platform"))
+    return out
+
+
+@route("GET", "/api/wins")
+def wins(req, body):
+    return {"wins": [_win_out(w) for w in req.app.store.wins()]}
+
+
+@route("POST", r"/api/wins/(?P<wid>\d+)")
+def win_update(req, body):
+    st = req.app.store
+    w = st.win_get(int(req.params["wid"]))
+    if not w:
+        raise ApiError(404, "Not found.")
+    f = {}
+    if "status" in body:
+        if body["status"] not in ("active", "delivered", "cancelled"):
+            raise ApiError(400, "Status must be active, delivered or cancelled.")
+        f["status"] = body["status"]
+    if "deadline" in body:
+        try:
+            f["deadline"] = date.fromisoformat(str(body["deadline"])).isoformat()
+        except ValueError:
+            raise ApiError(400, "The deadline must be a date.")
+        f["reminders"] = [x for x in w.get("reminders") or [] if not x.startswith("deadline") and x != "overdue"]
+    if "notes" in body:
+        f["notes"] = str(body["notes"] or "")[:5000]
+    if "checklist" in body:
+        items = body["checklist"] if isinstance(body["checklist"], list) else []
+        f["checklist"] = [{"text": str(i.get("text") or "")[:300], "done": bool(i.get("done"))}
+                          for i in items[:60] if isinstance(i, dict) and str(i.get("text") or "").strip()]
+    if "milestones" in body:
+        items = body["milestones"] if isinstance(body["milestones"], list) else []
+        out = []
+        for i in items[:20]:
+            if not isinstance(i, dict) or not str(i.get("title") or "").strip():
+                continue
+            try:
+                due = date.fromisoformat(str(i.get("due") or "")).isoformat()
+            except ValueError:
+                raise ApiError(400, "Each milestone needs a date.")
+            out.append({"title": str(i["title"])[:200], "due": due, "done": bool(i.get("done"))})
+        f["milestones"] = out
+    if f:
+        st.win_update(w["id"], **f)
+    return {"win": _win_out(st.win_get(w["id"]))}
+
+
+@route("GET", "/api/portfolio")
+def portfolio(req, body):
+    r = req.app.runner
+    return {"items": req.app.store.portfolio(),
+            "include_links": bool(r and r.cfg and r.cfg.portfolio.get("include_links"))}
+
+
+@route("POST", "/api/portfolio")
+def portfolio_save(req, body):
+    title = str(body.get("title") or "").strip()[:120]
+    desc = str(body.get("description") or "").strip()[:1200]
+    link = str(body.get("link") or "").strip()[:400]
+    tags = ", ".join(_strings(body.get("tags")))[:300]
+    if not title or not desc:
+        raise ApiError(400, "Give the item a title and a short description of what you did.")
+    if link and not re.fullmatch(r"https?://\S+", link):
+        raise ApiError(400, "The link must start with https://")
+    item_id = body.get("id")
+    iid = req.app.store.portfolio_save(int(item_id) if item_id else None, title, desc, link, tags)
+    return {"id": iid, "items": req.app.store.portfolio()}
+
+
+@route("POST", r"/api/portfolio/(?P<iid>\d+)/delete")
+def portfolio_delete(req, body):
+    req.app.store.portfolio_delete(int(req.params["iid"]))
+    return {"items": req.app.store.portfolio()}
+
+
+@route("POST", "/api/freelancer/test")
+def freelancer_test(req, body):
+    token = req.app.vault.secrets.get("freelancer_oauth_token")
+    if not token:
+        raise ApiError(400, "Add your Freelancer.com access token in Keys & security first.")
+    r = req.app.runner
+    fc = (r.cfg.platforms.get("freelancer") or {}) if r and r.cfg else {}
+    try:
+        api = FreelancerAPI(token, fc.get("api_base") or "https://www.freelancer.com/api")
+        me = api.me()
+        found = api.search(fc.get("query", ""), fc.get("project_types") or (), fc.get("min_avg_price") or 0,
+                           fc.get("jobs") or (), limit=5)
+    except FreelancerError as e:
+        raise ApiError(400, str(e))
+    return {"user": me.get("display_name") or me.get("username") or str(me.get("id")),
+            "projects": [{"title": p["title"], "url": p["url"]} for p in found]}
+
+
+@route("POST", r"/api/sites/(?P<site>workana|freelas99)/(?P<action>login-start|login-done)")
+def site_login(req, body):
+    if req.params["action"] == "login-start":
+        req.app.runner.command("login_start", req.params["site"])
+    else:
+        req.app.runner.command("login_done")
+
+
+@route("POST", "/api/digest/send")
+def digest_send(req, body):
+    req.app.runner.command("digest_now")
+
+
+# ---------------------------------------------------------------- Workana connects and the autopilot
+@route("POST", "/api/connects/read")
+def connects_read(req, body):
+    req.app.runner.command("survey_now")
+
+
+@route("POST", "/api/connects/set")
+def connects_set(req, body):
+    """Your connects as you see them on Workana, when BidPilot can't read them."""
+    weekly_left = _num(body.get("weekly_left"), 0, 10000, "Weekly connects left")
+    weekly_total = _num(body.get("weekly_total"), 0, 10000, "Weekly connects per week")
+    extra = _num(body.get("extra"), 0, 100000, "Extra connects")
+    if weekly_left > weekly_total:
+        raise ApiError(400, "Weekly connects left can't be more than the weekly total.")
+    old = {}
+    try:
+        old = json.loads(req.app.store.kv_get("account", "") or "{}") or {}
+    except ValueError:
+        pass
+    acc = {**{k: old[k] for k in ("level", "ranking", "plan", "plan_ends", "plan_checked_at") if old.get(k)},
+           "weekly_left": weekly_left, "weekly_total": weekly_total, "extra": extra,
+           "read_at": datetime.now().isoformat(timespec="seconds"), "source": "you"}
+    req.app.store.kv_set("account", json.dumps(acc))
+    req.app.store.add_event("info", f"Connects set by you: {weekly_left} of {weekly_total} weekly, {extra} extra.")
+    return {"ok": True}
+
+
+@route("POST", "/api/plan/make")
+def plan_make(req, body):
+    if not req.app.vault.secrets.get("anthropic_api_key"):
+        raise ApiError(400, "The plan is made by Claude: add your Anthropic API key first.")
+    req.app.runner.command("plan_now")
+
+
+@route("POST", r"/api/bot/(?P<action>start|stop|check-now)")
+def bot_control(req, body):
+    req.app.runner.command({"start": "start", "stop": "stop", "check-now": "check_now"}[req.params["action"]])
+
+
+@route("POST", r"/api/workana/(?P<action>login-start|login-done|logout)")
+def workana_login(req, body):
+    req.app.runner.command({"login-start": "login_start", "login-done": "login_done",
+                            "logout": "workana_logout"}[req.params["action"]])
+
+
