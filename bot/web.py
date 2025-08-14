@@ -798,3 +798,203 @@ def workana_login(req, body):
                             "logout": "workana_logout"}[req.params["action"]])
 
 
+# ---------------------------------------------------------------- replies to clients
+def _reply_out(r):
+    out = dict(r)
+    out["kind"] = r.get("kind") or "reply"
+    out["seconds_left"] = max(0, int((r.get("send_after") or 0) - time.time())) if r.get("status") == "scheduled" else None
+    out["has_preview"] = (DATA / "screenshots" / f"reply-{r['id']}-preview.png").exists()
+    return out
+
+
+@route("GET", "/api/replies")
+def replies(req, body):
+    return {"replies": [_reply_out(r) for r in req.app.store.replies(req.q("status") or None, 150)]}
+
+
+@route("POST", r"/api/replies/(?P<rid>\d+)/send")
+def reply_send(req, body):
+    rid = int(req.params["rid"])
+    r = req.app.store.reply_get(rid)
+    if not r:
+        raise ApiError(404, "Not found.")
+    text = str(body.get("text") or r["reply"]).strip()
+    if not text:
+        raise ApiError(400, "The reply is empty.")
+    req.app.runner.command("reply_send", rid, text)
+
+
+@route("POST", r"/api/replies/(?P<rid>\d+)/skip")
+def reply_skip(req, body):
+    req.app.store.reply_update(int(req.params["rid"]), status="skipped", note="Skipped by you.")
+
+
+@route("GET", r"/api/replies/(?P<rid>\d+)/screenshot")
+def reply_shot(req, body):
+    path = DATA / "screenshots" / f"reply-{int(req.params['rid'])}-preview.png"
+    if not path.exists():
+        raise ApiError(404, "No screenshot.")
+    return Binary(path.read_bytes(), "image/png")
+
+
+@route("POST", "/api/conversations/language")
+def conversation_language(req, body):
+    """Set (or clear, with "") the reply language for one conversation."""
+    url = str(body.get("url") or "")
+    if not req.app.store.conv_get(url):
+        raise ApiError(404, "Unknown conversation.")
+    lang = str(body.get("language") or "").lower()
+    if lang and not re.fullmatch(r"[a-z]{2}", lang):
+        raise ApiError(400, "Use a two-letter language code.")
+    req.app.store.conv_set(url, language_override=lang or None)
+
+
+@route("POST", r"/api/messages/(?P<action>check-now|preview)")
+def messages_action(req, body):
+    if req.params["action"] == "preview":
+        req.app.runner.command("reply_preview", 3)
+    else:
+        req.app.runner.command("reply_check_now")
+
+
+@route("GET", "/api/logs")
+def logs(req, body):
+    return {"lines": list(req.app.ring.lines)[-400:] if req.app.ring else []}
+
+
+# ---------------------------------------------------------------- settings & profile
+def _num(v, lo, hi, name, cast=int):
+    try:
+        x = cast(v)
+    except (TypeError, ValueError):
+        raise ApiError(400, f"{name} must be a number.")
+    if not lo <= x <= hi:
+        raise ApiError(400, f"{name} must be between {lo} and {hi}.")
+    return x
+
+
+def _strings(v, pattern=None, name="value"):
+    out = []
+    for x in (v if isinstance(v, list) else str(v or "").split(",")):
+        x = str(x).strip()
+        if not x:
+            continue
+        if pattern and not re.fullmatch(pattern, x):
+            raise ApiError(400, f"“{x}” isn't a valid {name}.")
+        out.append(x)
+    return out
+
+
+def clean_settings(s):
+    d = merge(DEFAULTS, s)
+    if d["mode"] not in ("dry-run", "approve", "auto"):
+        raise ApiError(400, "Mode must be dry-run, approve or auto.")
+    jf = d["job_feed"]
+    jf["enabled"] = bool(jf.get("enabled"))
+    jf["source"] = str(jf.get("source") or "").strip()
+    if jf["source"]:
+        parse_source(jf["source"])
+    jf["check_seconds"] = _num(jf.get("check_seconds"), 15, 3600, "Check every (seconds)")
+    jf["catch_up_hours"] = _num(jf.get("catch_up_hours"), 0, 72, "Catch-up hours", float)
+    jf["prescreen"] = bool(jf.get("prescreen"))
+    jf["follow_link_domains"] = _strings(jf.get("follow_link_domains"), r"[a-z0-9.-]+\.[a-z]{2,}", "domain")
+    d["search_enabled"] = bool(d.get("search_enabled"))
+    d["search_urls"] = _strings(d.get("search_urls"), r"https://(www\.)?workana\.com/\S+", "Workana search link")
+    f = d["filters"]
+    f["min_score"] = _num(f.get("min_score"), 0, 100, "Minimum score")
+    f["min_budget_usd"] = _num(f.get("min_budget_usd"), 0, 10 ** 6, "Minimum budget", float)
+    f["max_existing_bids"] = _num(f.get("max_existing_bids"), 0, 10 ** 4, "Maximum existing bids")
+    f["languages"] = [x.lower() for x in _strings(f.get("languages"), r"[A-Za-z]{2}", "language code")]
+    f["exclude_keywords"] = _strings(f.get("exclude_keywords"))
+    f["safety_level"] = _num(f.get("safety_level"), 0, 100, "Safety level")
+    names = {"minor": "a minor red flag", "moderate": "a moderate red flag", "serious": "a serious red flag",
+             "client": "each client check failed"}
+    pts = {**DEFAULTS["filters"]["safety_points"], **(f.get("safety_points") or {})}
+    f["safety_points"] = {k: _num(pts[k], 0, 100, f"Safety points for {names[k]}") for k in names}
+    lim = d["limits"]
+    for k, lo, hi in (("max_bids_per_day", 0, 500), ("max_new_projects_per_cycle", 1, 200),
+                      ("min_delay_seconds", 0, 7200), ("max_delay_seconds", 0, 7200), ("poll_minutes", 1, 1440)):
+        lim[k] = _num(lim.get(k), lo, hi, k.replace("_", " "))
+    if lim["min_delay_seconds"] > lim["max_delay_seconds"]:
+        raise ApiError(400, "The minimum pause can't be longer than the maximum pause.")
+    hours = lim.get("active_hours") or [0, 24]
+    lim["active_hours"] = [_num(hours[0], 0, 23, "Start hour"), _num(hours[1], 1, 24, "End hour")]
+    if lim["active_hours"][0] >= lim["active_hours"][1]:
+        raise ApiError(400, "Active hours: the start must be before the end.")
+    n = d["notify"]
+    n["telegram_chat_id"] = str(n.get("telegram_chat_id") or "").strip()
+    if n["telegram_chat_id"] and not re.fullmatch(r"-?\d{3,20}", n["telegram_chat_id"]):
+        raise ApiError(400, "The Telegram chat id is a number.")
+    n["check_workana_inbox"] = bool(n.get("check_workana_inbox"))
+    e = d["email"]
+    e["enabled"] = bool(e.get("enabled"))
+    h = d["humanizer"]
+    h["enabled"] = bool(h.get("enabled"))
+    h["service"] = h.get("service") or "auto"
+    if h["service"] not in ("auto", "humanizeai_pro", "custom"):
+        raise ApiError(400, "Humanizer service: auto, humanizeai_pro or custom.")
+    if h.get("url") and not str(h["url"]).startswith("https://"):
+        raise ApiError(400, "The humanizer URL must start with https://")
+    if h["enabled"] and h["service"] == "custom" and not h.get("url"):
+        raise ApiError(400, "Add your humanizer's endpoint URL, or choose HumanizeAI.pro.")
+    h["wait_seconds"] = _num(h.get("wait_seconds", 150), 10, 600, "Humanizer wait")
+    if not isinstance(h.get("extra_body"), dict):
+        raise ApiError(400, "Humanizer extra fields must be a JSON object.")
+    h["min_chars"] = _num(h.get("min_chars"), 0, 10000, "Humanizer minimum length")
+    a = d["anthropic"]
+    for role, what in (("match", "checking projects and messages"), ("write", "writing")):
+        model = str(a.get(f"{role}_model") or "").strip()
+        if not re.fullmatch(r"claude-[a-z0-9][a-z0-9.-]{1,80}", model):
+            raise ApiError(400, f"Claude model for {what}: use a model ID such as claude-sonnet-5-5.")
+        a[f"{role}_model"] = model
+        a[f"{role}_effort"] = a.get(f"{role}_effort") or "off"
+        if a[f"{role}_effort"] not in EFFORTS:
+            raise ApiError(400, "Thinking effort: off, low, medium, high, xhigh or max.")
+    pr = d["prompts"]
+    for kind, default, label in (("bid", DEFAULT_BID_PROMPT, "Proposal prompt"), ("reply", DEFAULT_REPLY_PROMPT, "Reply prompt")):
+        text = str(pr.get(kind) or "").replace("\r\n", "\n").strip()
+        if len(text) > PROMPT_MAX:
+            raise ApiError(400, f"{label}: up to {PROMPT_MAX:,} characters (now {len(text):,}).")
+        pr[kind] = "" if same_text(text, default) else text
+    ws = d["writing_style"]
+    for key, allowed, label in (("tone", TONES, "Tone"), ("level", LEVELS, "Writing level"), ("length", LENGTHS, "Length")):
+        ws[key] = ws.get(key) or next(iter(allowed))
+        if ws[key] not in allowed:
+            raise ApiError(400, f"{label}: one of {', '.join(allowed)}.")
+    ws["custom"] = bool(ws.get("custom"))
+    ws["samples"] = str(ws.get("samples") or "").strip()
+    n = words(ws["samples"])
+    if n > MAX_WORDS:
+        raise ApiError(400, f"Your writing for Custom style: up to {MAX_WORDS:,} words (now {n:,}).")
+    if ws["custom"] and n < MIN_WORDS:
+        raise ApiError(400, f"Custom style needs at least {MIN_WORDS} words of your own writing (now {n}).")
+    ar = d["auto_reply"]
+    if ar.get("mode") not in ("off", "approve", "auto"):
+        raise ApiError(400, "Reply mode must be off, approve or auto.")
+    ar.pop("same_language_for", None)
+    ar.pop("default_language", None)
+    mine = []
+    for x in _strings(ar.get("my_languages"), r"[A-Za-z]{2}", "language code"):
+        if x.lower() not in mine:
+            mine.append(x.lower())
+    if not mine:
+        raise ApiError(400, "Choose at least one of your languages.")
+    ar["my_languages"] = mine
+    if ar.get("reply_language") not in ("match", "fixed"):
+        raise ApiError(400, "Reply language must be match or fixed.")
+    ar["main_language"] = str(ar.get("main_language") or mine[0]).lower()
+    if ar["main_language"] not in mine:
+        raise ApiError(400, "Your main reply language must be one of your languages.")
+    if ar.get("client_requests") not in ("mine", "any"):
+        raise ApiError(400, "Client language requests must be mine or any.")
+    ar["humanize"] = bool(ar.get("humanize"))
+    ar["check_minutes"] = _num(ar.get("check_minutes"), 1, 240, "Check messages every (minutes)", float)
+    dm = ar.get("delay_minutes") or [2, 8]
+    ar["delay_minutes"] = [_num(dm[0], 0, 240, "Wait before replying, from", float), _num(dm[1], 0, 240, "Wait before replying, to", float)]
+    if ar["delay_minutes"][0] > ar["delay_minutes"][1]:
+        raise ApiError(400, "The shortest wait before replying can't be longer than the longest.")
+    ar["max_per_conversation_per_day"] = _num(ar.get("max_per_conversation_per_day"), 0, 50, "Replies per conversation per day")
+    ar["my_name"] = str(ar.get("my_name") or "").strip()[:80]
+    pat = str(ar.get("conversation_link_pattern") or "").strip()
+    try:
+        re.compile(pat)
