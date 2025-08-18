@@ -998,3 +998,203 @@ def clean_settings(s):
     pat = str(ar.get("conversation_link_pattern") or "").strip()
     try:
         re.compile(pat)
+    except re.error:
+        raise ApiError(400, "The conversation link pattern isn't a valid regular expression.")
+    ar["conversation_link_pattern"] = pat[:300] or DEFAULTS["auto_reply"]["conversation_link_pattern"]
+    ar["send_with_enter"] = bool(ar.get("send_with_enter"))
+    ar["type_like_person"] = bool(ar.get("type_like_person", True))
+    ar["typing_wpm"] = _num(ar.get("typing_wpm", 70), 10, 400, "Typing speed")
+    cc = d["client_check"]
+    cc["enabled"] = bool(cc.get("enabled"))
+    cc["min_rating"] = _num(cc.get("min_rating"), 0, 5, "Minimum client rating", float)
+    cc["require_payment_verified"] = bool(cc.get("require_payment_verified"))
+    cc["skip_new_clients"] = bool(cc.get("skip_new_clients"))
+    cc["min_hire_rate"] = _num(cc.get("min_hire_rate"), 0, 100, "Minimum hire rate", float)
+    qc = d["quality_check"]
+    qc["enabled"] = bool(qc.get("enabled"))
+    qc["min_score"] = _num(qc.get("min_score"), 0, 100, "Minimum quality")
+    dc = d["duplicate_check"]
+    dc["enabled"] = bool(dc.get("enabled"))
+    dc["threshold"] = _num(dc.get("threshold"), 0.2, 1, "Similarity limit", float)
+    dc["days"] = _num(dc.get("days"), 1, 365, "Compare with the last (days)")
+    pr = d["pricing"]
+    pr["hourly_rate_usd"] = _num(pr.get("hourly_rate_usd"), 0, 10000, "Hourly rate", float)
+    pr["min_project_usd"] = _num(pr.get("min_project_usd"), 0, 10 ** 6, "Minimum project price", float)
+    if pr.get("strategy") not in STRATEGIES:
+        raise ApiError(400, "Pricing strategy must be auto, competitive, balanced or premium.")
+    d["portfolio"]["include_links"] = bool(d["portfolio"].get("include_links"))
+    d["learning"]["use_examples"] = bool(d["learning"].get("use_examples"))
+    bb = d["bid_budget"]
+    bb["enabled"] = bool(bb.get("enabled"))
+    bb["monthly_bids"] = _num(bb.get("monthly_bids"), 0, 100000, "Bids per month")
+    bb["renews_on_day"] = _num(bb.get("renews_on_day"), 1, 31, "Renewal day")
+    bb["reserve_percent"] = _num(bb.get("reserve_percent"), 0, 90, "Reserve")
+    bb["reserve_min_score"] = _num(bb.get("reserve_min_score"), 0, 100, "Score needed from the reserve")
+    bb["platforms"] = [x for x in _strings(bb.get("platforms")) if x in ("workana", "freelancer", "freelas99")] or ["workana"]
+    dg = d["digest"]
+    dg["enabled"] = bool(dg.get("enabled"))
+    if not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", str(dg.get("time") or "")):
+        raise ApiError(400, "The summary time must look like 08:30.")
+    fu = d["follow_ups"]
+    if fu.get("mode") not in ("off", "approve", "auto"):
+        raise ApiError(400, "Follow-ups must be off, approve or auto.")
+    fu["after_days"] = _num(fu.get("after_days"), 1, 30, "Follow up after (days)")
+    wn = d["wins"]
+    wn["default_delivery_days"] = _num(wn.get("default_delivery_days"), 1, 365, "Default delivery time")
+    wn["remind_days_before"] = sorted({_num(x, 0, 60, "Reminder days") for x in _strings(wn.get("remind_days_before"))},
+                                      reverse=True)
+    sf = d["safety"]
+    sf["auto_pause"] = bool(sf.get("auto_pause"))
+    sf["max_errors_in_row"] = _num(sf.get("max_errors_in_row"), 0, 100, "Errors in a row before pausing")
+    sf["no_reply_alert_after"] = _num(sf.get("no_reply_alert_after"), 0, 1000, "Proposals without answers")
+    sf["pause_on_no_replies"] = bool(sf.get("pause_on_no_replies"))
+    pl = d["platforms"]
+    pl["workana"]["enabled"] = bool(pl["workana"].get("enabled"))
+    fl = pl["freelancer"]
+    fl["enabled"] = bool(fl.get("enabled"))
+    fl["query"] = str(fl.get("query") or "").strip()[:200]
+    fl["jobs"] = [int(x) for x in _strings(fl.get("jobs"), r"\d{1,7}", "skill id")]
+    fl["project_types"] = [x for x in _strings(fl.get("project_types")) if x in ("fixed", "hourly")] or ["fixed", "hourly"]
+    fl["min_avg_price"] = _num(fl.get("min_avg_price"), 0, 10 ** 6, "Minimum average price", float)
+    fl["check_minutes"] = _num(fl.get("check_minutes"), 5, 1440, "Check Freelancer.com every (minutes)")
+    fl["max_per_check"] = _num(fl.get("max_per_check"), 1, 50, "Projects per check")
+    fl["milestone_percentage"] = _num(fl.get("milestone_percentage"), 1, 100, "Milestone percentage")
+    if not re.fullmatch(r"https://[a-z0-9.-]+(:\d+)?(/\S*)?|http://(127\.0\.0\.1|localhost)(:\d+)?(/\S*)?",
+                        str(fl.get("api_base") or "")):
+        raise ApiError(400, "The Freelancer.com API address must start with https://")
+    nf = pl["freelas99"]
+    nf["enabled"] = bool(nf.get("enabled"))
+    nf["search_urls"] = _strings(nf.get("search_urls"), r"https://(www\.)?99freelas\.com\.br/\S+", "99Freelas search link")
+    nf["check_minutes"] = _num(nf.get("check_minutes"), 5, 1440, "Check 99Freelas every (minutes)")
+    cx = d["connects"]
+    cx["enabled"] = bool(cx.get("enabled"))
+    cx["read_from_workana"] = bool(cx.get("read_from_workana"))
+    cx["read_every_hours"] = _num(cx.get("read_every_hours"), 1, 168, "Read connects every (hours)", float)
+    cx["pages"] = _strings(cx.get("pages"), r"https://(www\.)?workana\.com/\S*", "Workana page address")
+    cx["leftover_hours"] = _num(cx.get("leftover_hours"), 6, 96, "Hours before Monday for leftovers")
+    cx["leftover_min_score"] = _num(cx.get("leftover_min_score"), 0, 100, "Score for leftover weekly connects")
+    cx["max_bids_low_match"] = _num(cx.get("max_bids_low_match"), 0, 1000, "Bids limit for weaker matches")
+    cx["extra_min_score"] = _num(cx.get("extra_min_score"), 0, 100, "Score for extra connects")
+    cx["extra_per_week"] = _num(cx.get("extra_per_week"), 0, 1000, "Extra connects per week")
+    cx["extra_keep"] = _num(cx.get("extra_keep"), 0, 10000, "Extra connects to keep")
+    if cx["leftover_min_score"] > d["filters"]["min_score"]:
+        raise ApiError(400, "The score for leftover weekly connects should be at most your minimum match score.")
+    if cx["extra_min_score"] < d["filters"]["min_score"]:
+        raise ApiError(400, "The score for extra connects should be at least your minimum match score.")
+    ap = d["autopilot"]
+    ap["enabled"] = bool(ap.get("enabled"))
+    ap["floor_score"] = _num(ap.get("floor_score"), 0, 100, "Never bid below")
+    ap["every_hours"] = _num(ap.get("every_hours"), 6, 168, "Plan every (hours)", float)
+    sc = d["scam"]
+    if d["filters"].get("on_fail") not in ("hold", "skip"):
+        raise ApiError(400, "Matches a check flags: hold (write the proposal and hold it) or skip.")
+    if sc.get("likely") not in ("skip", "hold"):
+        raise ApiError(400, "Likely scams: skip or hold.")
+    if sc.get("possible") not in ("hold", "skip", "allow"):
+        raise ApiError(400, "Possible scams: hold, skip or allow.")
+    sc["alert"] = bool(sc.get("alert"))
+    d["browser"]["headless"] = bool(d["browser"].get("headless"))
+    if d["browser"].get("channel") not in ("", None, "chrome", "msedge"):
+        raise ApiError(400, "Browser must be the built-in one, chrome or msedge.")
+    if d["browser"].get("where") not in ("yours", "own"):
+        raise ApiError(400, "Where BidPilot opens Workana: your browser (yours) or its own window (own).")
+    d["ui"]["port"] = _num(d["ui"].get("port"), 1024, 65535, "Port")
+    return d
+
+
+@route("GET", "/api/settings")
+def get_settings(req, body):
+    return {"settings": load_raw(req.app.cfg_path),
+            "prompt_defaults": {"bid": DEFAULT_BID_PROMPT, "reply": DEFAULT_REPLY_PROMPT}}
+
+
+# "See the full prompt" in Settings, Prompts: what Claude reads, with a sample project and conversation
+SAMPLE_PROJECT = """Chatbot for our dental clinic's website
+Budget: USD 500 - 1,000 (fixed price) · 7 proposals · published 2 hours ago
+
+We are a dental clinic in Lisbon. We need a chatbot on our website that answers patients' questions from our FAQ and
+price list, and lets them ask for an appointment (we confirm it by phone). It must work in Portuguese and English.
+
+Please start your proposal with the word "molar", tell us about a similar project you did, and how long the first
+version would take.
+
+Client: Clínica Sorriso · Portugal · 4.8 stars (12 reviews) · 9 projects posted"""
+SAMPLE_FORM = {"context": "Send your proposal for: Chatbot for our dental clinic's website", "fields": [
+    {"idx": 0, "kind": "textarea", "label": "Proposal", "required": True},
+    {"idx": 1, "kind": "number", "label": "Amount (USD)", "required": True},
+    {"idx": 2, "kind": "number", "label": "Delivery time (days)", "required": True},
+    {"idx": 3, "kind": "button", "label": "Send proposal"}]}
+SAMPLE_PROPOSAL = ("molar: you need a website chatbot that answers patients from your FAQ and price list and takes "
+                   "appointment requests, in Portuguese and English. … (the proposal you sent)")
+SAMPLE_THREAD = ("Clínica Sorriso: Hi! Thanks for your proposal. Could you start on Monday? And could the chatbot also "
+                 "email us when a patient asks for an appointment?")
+
+
+@route("POST", "/api/prompts/preview")
+def prompts_preview(req, body):
+    kind = body.get("kind")
+    if kind not in ("bid", "reply"):
+        raise ApiError(400, "Which prompt: bid or reply.")
+    text = str(body.get("text") or "").replace("\r\n", "\n").strip()
+    if len(text) > PROMPT_MAX:
+        raise ApiError(400, f"Up to {PROMPT_MAX:,} characters (now {len(text):,}).")
+    raw = merge(load_raw(req.app.cfg_path), body.get("settings") or {})     # with your unsaved changes
+    cfg = SimpleNamespace(prompts={kind: text}, writing_style=raw.get("writing_style") or {})
+    p = data_file(raw.get("profile_file", "profile.md"))
+    profile = (p.read_text(encoding="utf-8") if p.exists() else "").strip() or "(Your profile is empty: add it on the Profile page.)"
+    if kind == "bid":
+        message, tool = draft_prompt(cfg, SAMPLE_PROJECT, SAMPLE_FORM), FILL_TOOL["name"]
+    else:
+        ar = raw.get("auto_reply") or {}
+        message = reply_prompt(cfg, SAMPLE_THREAD, SAMPLE_PROPOSAL, ar.get("my_name", ""), LLM.language_rule(ar))
+        tool = REPLY_TOOL["name"]
+    return {"system": system_text(profile), "message": message, "tool": tool, "prompt": prompt_text(cfg, kind)}
+
+
+HUMANIZER_SAMPLE = ("Hi! I read your project and I can build the assistant you described. I have built similar chatbots "
+                    "that answer customers from a company's own documents, with tests and a short guide for your team. "
+                    "I would start with a small working version in the first week, so you can try it with real "
+                    "questions, and then improve the answers together. Which documents should it answer from first?")
+
+
+@route("POST", "/api/humanizer/test")
+def humanizer_test(req, body):
+    """Settings, Humanizer, Test: one sample paragraph through your humanizer (it uses one request of its credits)."""
+    from .humanizer import Humanizer
+    cfg = dict(load_raw(req.app.cfg_path).get("humanizer") or {})
+    cfg["enabled"] = True
+    hz = Humanizer(cfg, (req.app.vault.secrets.get("humanizer_api_key") or "") if req.app.vault else "")
+    ok, out, secs = hz.test(HUMANIZER_SAMPLE)
+    return {"ok": ok, "service": hz.name, "seconds": secs, "before": HUMANIZER_SAMPLE,
+            ("text" if ok else "error"): out}
+
+
+@route("POST", "/api/humanizer/use")
+def humanizer_use(req, body):
+    """Turn the humanizer on (after you add its key in Settings): proposals and replies are reworded from now on."""
+    app = req.app
+    raw = load_raw(app.cfg_path)
+    raw["humanizer"]["enabled"] = bool(body.get("on", True))
+    Config.save(app.cfg_path, clean_settings(raw))
+    app.settings_changed()
+    return {"ok": True}
+
+
+@route("POST", "/api/settings")
+def save_settings(req, body):
+    app = req.app
+    path = resolve_path(app.cfg_path)
+    new = clean_settings(merge(load_raw(app.cfg_path), body.get("settings") or {}))
+    backup = path.read_text(encoding="utf-8") if path.exists() else None
+    Config.save(app.cfg_path, new)
+    try:
+        Config(app.cfg_path)
+    except SystemExit as e:
+        if backup is not None:
+            path.write_text(backup, encoding="utf-8")
+        raise ApiError(400, str(e))
+    app.settings_changed()
+    return {"ok": True, "settings": new}
+
+
+@route("GET", "/api/profile")
