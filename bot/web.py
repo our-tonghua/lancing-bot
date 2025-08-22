@@ -1198,3 +1198,203 @@ def save_settings(req, body):
 
 
 @route("GET", "/api/profile")
+def get_profile(req, body):
+    p = data_file(load_raw(req.app.cfg_path).get("profile_file", "profile.md"))
+    return {"text": p.read_text(encoding="utf-8") if p.exists() else ""}
+
+
+def _write_profile(app, text):
+    """Saves your profile; the previous one is kept as profile.md.bak."""
+    if len(text) > 60000:
+        raise ApiError(400, "The profile is too long (60,000 characters max).")
+    p = data_file(load_raw(app.cfg_path).get("profile_file", "profile.md"))
+    if p.exists():
+        shutil.copyfile(p, p.with_suffix(".md.bak"))
+    p.write_text(text, encoding="utf-8")
+    app.settings_changed(feed_too=False)
+
+
+@route("POST", "/api/profile")
+def save_profile(req, body):
+    _write_profile(req.app, str(body.get("text") or ""))
+    return {"ok": True}
+
+
+def _kv_json(store, key):
+    try:
+        return json.loads(store.kv_get(key) or "null")
+    except ValueError:
+        return None
+
+
+@route("GET", "/api/profile/import")
+def profile_import_state(req, body):
+    """Where reading your Workana profile stands, and the suggestion waiting for your review."""
+    st = req.app.store
+    # the status first: the suggestion is saved before "done", so a "done" read here always comes with its suggestion
+    status = _kv_json(st, "profile_import") or {"state": "none"}
+    sug = _kv_json(st, "profile_suggestion")
+    if sug:
+        have = st.portfolio()
+        titles = {(p.get("title") or "").strip().lower() for p in have}
+        links = {(p.get("link") or "").strip().lower() for p in have if p.get("link")}
+        for it in sug.get("portfolio") or []:
+            it["exists"] = it["title"].lower() in titles or bool(it.get("link") and it["link"].lower() in links)
+    return {"status": status, "suggestion": sug}
+
+
+@route("POST", "/api/profile/import")
+def profile_import_start(req, body):
+    url = str(body.get("url") or "").strip()
+    if url and not re.fullmatch(r"https://(www\.)?workana\.com/\S+", url, re.I):
+        raise ApiError(400, "Paste the address of your profile on Workana. It starts with https://www.workana.com/")
+    r = req.app.runner
+    if not r or not r.bot:
+        raise ApiError(400, (r.error if r and r.error else "") or "BidPilot isn't ready yet. Try again in a moment.")
+    if not r.cfg.api_key:
+        raise ApiError(400, "Add your Anthropic API key in Keys & security first: Claude writes the profile.")
+    req.app.store.kv_set("profile_import", json.dumps({"state": "working"}))
+    r.command("profile_import", url)
+    return {"ok": True}
+
+
+def _import_working(app):
+    app.store.kv_set("profile_import", json.dumps({"state": "working"}))
+
+
+def _start_suggestion(app, fn):
+    """Claude writes the suggestion in the background (no browser needed); the page follows /api/profile/import."""
+    _import_working(app)
+
+    def work():
+        try:
+            fn()
+            app.store.kv_set("profile_import", json.dumps({"state": "done"}))
+        except Exception as e:
+            log.warning("Profile suggestion failed: %s", e)
+            app.store.kv_set("profile_import", json.dumps({"state": "error", "error": str(e)[:300] or type(e).__name__}))
+    threading.Thread(target=work, name="profile-suggestion", daemon=True).start()
+
+
+def _ready_bot(app, claude=True):
+    r = app.runner
+    if not r or not r.bot:
+        raise ApiError(400, (r.error if r and r.error else "") or "BidPilot isn't ready yet. Try again in a moment.")
+    if claude and not r.cfg.api_key:
+        raise ApiError(400, "Add your Anthropic API key in Keys & security first: Claude writes the profile.")
+    return r.bot
+
+
+@route("POST", "/api/profile/resume")
+def profile_resume(req, body):
+    """A resume (PDF, Word or text) for Claude to turn into a suggested profile and portfolio."""
+    name = re.sub(r"[\\/:*?\"<>|\x00-\x1f]", "_", str(body.get("name") or "resume").split("/")[-1].split("\\")[-1])[:120]
+    try:
+        data = base64.b64decode(str(body.get("data") or ""), validate=True)
+    except ValueError:
+        raise ApiError(400, "The file didn't arrive in one piece. Try again.")
+    try:
+        doc = resume.read(name, data)
+    except resume.ResumeError as e:
+        raise ApiError(400, str(e))
+    bot = _ready_bot(req.app)
+    _start_suggestion(req.app, lambda: bot.suggest_from_resume(name, doc))
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- BidPilot Connector (the extension in your browser)
+CONNECTOR_TTL = 15 * 60
+WORKANA_PAGE = re.compile(r"https://([a-z0-9-]+\.)?workana\.com/\S*", re.I)
+
+
+def _connector_take(app, code, actions, first=None):
+    """The one-time request this answers: it must be BidPilot's own, unused and recent. first() runs before the page
+    can see it as received (so a page that sees "received" never reads the state from before)."""
+    with app.lock:
+        r = app.connector.get(str(code or ""))
+        if not r or r["action"] not in actions:
+            raise ApiError(403, "This tab wasn't opened by BidPilot. Start again from BidPilot.")
+        if r["state"] != "waiting":
+            raise ApiError(403, "This was already sent. Start again from BidPilot if you need to.")
+        if time.time() - r["at"] > CONNECTOR_TTL:
+            r["state"] = "expired"
+            raise ApiError(403, "This request expired. Start again from BidPilot.")
+        if first:
+            first()
+        r["state"] = "received"
+        return r
+
+
+def _workana_cookies(raw):
+    """Your browser's Workana cookies, as BidPilot's browser takes them. Cloudflare's own stay out: they only work
+    in the browser that got them."""
+    out, now = [], time.time()
+    for c in raw if isinstance(raw, list) else []:
+        if not isinstance(c, dict):
+            continue
+        name, value, domain = str(c.get("name") or ""), str(c.get("value") or ""), str(c.get("domain") or "")
+        if (not name or len(name) > 256 or len(value) > 8192 or CLOUDFLARE_COOKIE.match(name)
+                or not re.fullmatch(r"\.?([a-z0-9-]+\.)*workana\.com", domain, re.I)):
+            continue
+        exp = c.get("expirationDate")
+        if isinstance(exp, (int, float)) and not c.get("session") and exp <= now:
+            continue
+        same = {"no_restriction": "None", "lax": "Lax", "strict": "Strict"}.get(str(c.get("sameSite") or "").lower(), "Lax")
+        secure = bool(c.get("secure"))
+        if same == "None" and not secure:
+            same = "Lax"
+        out.append({"name": name, "value": value, "domain": domain, "path": str(c.get("path") or "/")[:512],
+                    "expires": float(exp) if isinstance(exp, (int, float)) and not c.get("session") else -1,
+                    "httpOnly": bool(c.get("httpOnly")), "secure": secure, "sameSite": same})
+    return out[:150]
+
+
+@route("POST", "/api/connector/request")
+def connector_request(req, body):
+    """BidPilot asks the connector in this browser for your Workana profile or login. You get the Workana address
+    to open, with a one-time code in it."""
+    action = str(body.get("action") or "")
+    if action not in ("profile", "login", "pair"):
+        raise ApiError(400, "Unknown request.")
+    port = str(body.get("port") or req.app.port)
+    if action == "pair":         # Settings → Connect this browser: the page hands the code to the connector itself
+        code = secrets.token_urlsafe(24)
+        with req.app.lock:
+            req.app.connector[code] = {"action": "pair", "at": time.time(), "state": "waiting"}
+        return {"code": code}
+    if f"127.0.0.1:{port}" not in req.app.allowed_hosts:
+        port = str(req.app.port)
+    if action == "profile":
+        _ready_bot(req.app)
+        url = str(body.get("url") or "").strip() or (req.app.store.kv_get("workana_profile_url") or "")
+        if url and not re.fullmatch(r"https://(www\.)?workana\.com/\S+", url, re.I):
+            raise ApiError(400, "Paste the address of your profile on Workana. It starts with https://www.workana.com/")
+        what, target = ("profile", url) if url else ("find", "https://www.workana.com/dashboard")
+    else:
+        _ready_bot(req.app, claude=False)
+        what, target = "login", "https://www.workana.com/dashboard"
+    code = secrets.token_urlsafe(24)
+    with req.app.lock:
+        now = time.time()
+        for k in [k for k, v in req.app.connector.items() if now - v["at"] > 2 * CONNECTOR_TTL]:
+            del req.app.connector[k]
+        req.app.connector[code] = {"action": what, "at": now, "state": "waiting"}
+    return {"code": code, "open": f"{target.split('#')[0]}#bidpilot={what}.{code}.{port}"}
+
+
+@route("GET", r"/api/connector/request/(?P<code>[A-Za-z0-9_-]{16,64})")
+def connector_request_state(req, body):
+    code = req.params["code"]
+    with req.app.lock:
+        r = dict(req.app.connector.get(code) or {})
+    if not r:
+        return {"state": "unknown"}
+    if r["state"] == "waiting" and time.time() - r["at"] > CONNECTOR_TTL:
+        r["state"] = "expired"
+    out = {"state": r["state"]}
+    if r["action"] == "login":
+        out["login"] = req.app.runner.login_checks.get(code) if req.app.runner else None
+    return out
+
+
+# ---------------------------------------------------------------- your browser, through BidPilot Connector
