@@ -1398,3 +1398,203 @@ def connector_request_state(req, body):
 
 
 # ---------------------------------------------------------------- your browser, through BidPilot Connector
+def _token_hash(token):
+    return hashlib.sha256(str(token).encode()).hexdigest()
+
+
+@route("POST", "/api/connector/pair", auth="connector")
+def connector_pair(req, body):
+    """The connector trades the one-time code from Settings for a key of its own. BidPilot keeps only the key's
+    hash, and connecting another browser replaces it (one browser works for BidPilot at a time)."""
+    _connector_take(req.app, body.get("code"), ("pair",))
+    token = secrets.token_urlsafe(32)
+    req.app.store.kv_set("connector_token", _token_hash(token))
+    req.app.store.kv_set("connector_paired_at", str(int(time.time())))
+    BRIDGE.paired = True
+    if req.app.runner:
+        req.app.runner.command("probe_login")       # is Workana logged in, in this browser?
+    log.info("A browser was connected to BidPilot (BidPilot Connector).")
+    return {"token": token}
+
+
+@route("POST", "/api/connector/poll", auth="connector")
+def connector_poll(req, body):
+    """The connector checks in: answers to earlier steps come in, the next steps go out. With nothing to do it
+    waits up to 20 seconds before answering."""
+    want = req.app.store.kv_get("connector_token") or ""
+    if not want or not hmac.compare_digest(want, _token_hash(body.get("token") or "")):
+        raise ApiError(401, "This browser isn't connected to BidPilot. Connect it again in Settings.", code="unpaired")
+    results = body.get("results") if isinstance(body.get("results"), list) else []
+    cmds = BRIDGE.poll(results[:50], str(body.get("version") or ""))
+    req.unsent = lambda: BRIDGE.give_back(cmds)     # the browser closed meanwhile: they wait for its return
+    return {"cmds": cmds}
+
+
+@route("GET", "/api/connector/status")
+def connector_status(req, body):
+    paired = bool(req.app.store.kv_get("connector_token"))
+    st = BRIDGE.status()
+    return {"paired": paired, "connected": paired and st["connected"], "version": st["version"] if paired else ""}
+
+
+@route("POST", "/api/connector/unpair")
+def connector_unpair(req, body):
+    req.app.store.kv_set("connector_token", "")
+    BRIDGE.paired = False
+    return {"ok": True}
+
+
+@route("POST", "/api/connector/send/profile", auth="connector")
+def connector_profile(req, body):
+    page = body.get("page") if isinstance(body.get("page"), dict) else {}
+    url = str(page.get("url") or "")
+    if not WORKANA_PAGE.fullmatch(url):
+        raise ApiError(400, "That isn't a Workana page.")
+    text = str(page.get("text") or "")[:60000]
+    if len(text.strip()) < 50:
+        raise ApiError(400, "The page looks empty. Wait until your profile has loaded, then reload the tab.")
+    links = [u[:400] for u in (page.get("links") or []) if isinstance(u, str) and re.fullmatch(r"https?://\S+", u)][:60]
+    bot = _ready_bot(req.app)
+    _connector_take(req.app, body.get("code"), ("find", "profile"), first=lambda: _import_working(req.app))
+    _start_suggestion(req.app, lambda: bot.suggest_from_workana_page(url.split("#")[0], text, links))
+    return {"ok": True}
+
+
+@route("POST", "/api/connector/send/login", auth="connector")
+def connector_login(req, body):
+    cookies = _workana_cookies(body.get("cookies"))
+    if not cookies:
+        raise ApiError(400, "This browser has no Workana login. Log in to Workana in this tab, then send it again.")
+    r = req.app.runner
+    _ready_bot(req.app, claude=False)
+    code = str(body.get("code") or "")
+    _connector_take(req.app, code, ("login",))
+    r.command("login_check", code, cookies)     # BidPilot saves it and tries it, between jobs
+    return {"ok": True}
+
+
+@route("POST", "/api/profile/import/apply")
+def profile_import_apply(req, body):
+    """Saves the reviewed profile, and adds the portfolio items you ticked (ones you already have are skipped)."""
+    st = req.app.store
+    sug = _kv_json(st, "profile_suggestion")
+    if not sug:
+        raise ApiError(400, "There's no suggestion to save. Read your Workana profile again.")
+    text = str(body.get("text") or "")
+    if len(text.strip()) < 50:
+        raise ApiError(400, "The profile is empty.")
+    picked = body.get("portfolio") or []
+    if not isinstance(picked, list) or not all(isinstance(i, int) and not isinstance(i, bool) for i in picked):
+        raise ApiError(400, "Bad portfolio selection.")
+    items = sug.get("portfolio") or []
+    _write_profile(req.app, text)
+    have = st.portfolio()
+    titles = {(p.get("title") or "").strip().lower() for p in have}
+    added = 0
+    for i in sorted(set(picked)):
+        if not 0 <= i < len(items):
+            continue
+        it = items[i]
+        if it["title"].lower() in titles:
+            continue
+        st.portfolio_save(None, it["title"], it["description"], it.get("link") or "", it.get("tags") or "")
+        titles.add(it["title"].lower())
+        added += 1
+    st.kv_set("profile_suggestion", "")
+    st.kv_set("profile_import", "")
+    return {"ok": True, "added": added}
+
+
+@route("POST", "/api/profile/import/discard")
+def profile_import_discard(req, body):
+    req.app.store.kv_set("profile_suggestion", "")
+    req.app.store.kv_set("profile_import", "")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- Telegram job feed
+@route("POST", "/api/feed/source")
+def feed_source(req, body):
+    data = load_raw(req.app.cfg_path)
+    if "source" in body:
+        src = str(body.get("source") or "").strip()
+        if src:
+            parse_source(src)
+        data["job_feed"]["source"] = src
+    if "enabled" in body:
+        data["job_feed"]["enabled"] = bool(body["enabled"])
+    Config.save(req.app.cfg_path, clean_settings(data))
+    req.app.settings_changed()
+    return {"ok": True}
+
+
+@route("POST", "/api/feed/test")
+def feed_test(req, body):
+    cfg = load_raw(req.app.cfg_path)["job_feed"]
+    src = str(body.get("source") or cfg.get("source") or "").strip()
+    if not src:
+        raise ApiError(400, "Enter the Telegram link of the job channel first.")
+    return req.app.feed.test(src, cfg.get("follow_link_domains") or [])
+
+
+@route("POST", "/api/telegram/creds", auth="elevated")
+def telegram_creds(req, body):
+    api_id, api_hash = str(body.get("api_id") or "").strip(), str(body.get("api_hash") or "").strip()
+    if not api_id.isdigit() or not re.fullmatch(r"[0-9a-fA-F]{32}", api_hash):
+        raise ApiError(400, "The API ID is a number and the API hash is 32 letters/digits (from my.telegram.org).")
+    req.app.vault.set_secret("telegram_api_id", api_id)
+    req.app.vault.set_secret("telegram_api_hash", api_hash)
+    return {"ok": True}
+
+
+@route("POST", r"/api/telegram/login/(?P<step>start|code|password)", auth="elevated")
+def telegram_login(req, body):
+    feed = req.app.feed
+    step = req.params["step"]
+    if step == "start":
+        return {"next": feed.login_start(body.get("phone"))}
+    if step == "code":
+        return {"next": feed.login_code(body.get("code"))}
+    return {"next": feed.login_password(body.get("password") or "")}
+
+
+@route("POST", "/api/telegram/logout", auth="elevated")
+def telegram_logout(req, body):
+    req.app.feed.logout()
+
+
+# ---------------------------------------------------------------- keys & security
+def _mask(v):
+    return security.mask(v)
+
+
+@route("GET", "/api/keys")
+def keys(req, body):
+    s = req.app.vault.secrets
+    names = list(KNOWN_KEYS) + [n for n in s if n not in KNOWN_KEYS]
+    return {"keys": [{"name": n, "label": KNOWN_KEYS.get(n, n), "set": bool(s.get(n)), "masked": _mask(s.get(n, "")),
+                      "known": n in KNOWN_KEYS} for n in names]}
+
+
+@route("POST", "/api/keys/reveal", auth="elevated")
+def key_reveal(req, body):
+    v = req.app.vault.secrets.get(str(body.get("name")))
+    if v is None:
+        raise ApiError(404, "That key isn't set.")
+    return {"value": v}
+
+
+@route("POST", "/api/keys/set", auth="elevated")
+def key_set(req, body):
+    name = str(body.get("name") or "").strip().lower()
+    value = str(body.get("value") or "").strip()
+    if not re.fullmatch(r"[a-z][a-z0-9_]{1,40}", name):
+        raise ApiError(400, "Key names use lowercase letters, digits and _.")
+    if not value:
+        raise ApiError(400, "Enter a value.")
+    check = security.CHECKS.get(name)
+    if check and not check[0](value) and not body.get("force"):
+        raise ApiError(400, check[1] + ". Save anyway?", confirm=True)
+    req.app.vault.set_secret(name, value)
+    req.app.settings_changed(feed_too=name.startswith("telegram_api"))
+    return {"ok": True}
