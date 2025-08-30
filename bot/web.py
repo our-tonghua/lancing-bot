@@ -1598,3 +1598,112 @@ def key_set(req, body):
     req.app.vault.set_secret(name, value)
     req.app.settings_changed(feed_too=name.startswith("telegram_api"))
     return {"ok": True}
+
+
+@route("POST", "/api/keys/delete", auth="elevated")
+def key_delete(req, body):
+    req.app.vault.delete_secret(str(body.get("name")))
+    req.app.settings_changed(feed_too=False)
+
+
+@route("GET", "/api/security")
+def security_info(req, body):
+    v = req.app.vault
+    mine = v.this_device_id()
+    return {"devices": [{"id": d["id"], "name": d["name"], "added": d["added"], "last_used": d["last_used"],
+                         "this": d["id"] == mine} for d in v.data["trusted_devices"]],
+            "this_trusted": v.is_trusted_device(),
+            "require_2fa_every_start": bool(v.data["settings"].get("require_2fa_every_start")),
+            "recovery_left": len(v.data["recovery_hashes"]),
+            "telegram_logged_in": bool(v.get_private("telegram_session")),
+            "telegram_creds": bool(v.secrets.get("telegram_api_id") and v.secrets.get("telegram_api_hash")),
+            "workana_session_saved": bool((v.load_session() or {}).get("cookies"))}
+
+
+@route("POST", "/api/security/password", auth="elevated")
+def change_password(req, body):
+    app = req.app
+    app.check_rate()
+    try:
+        check = Vault.unlock(body.get("current") or "")
+    except WrongPassword:
+        app.failed()
+        raise ApiError(401, "The current password is wrong.")
+    if not check.same_key(app.vault):
+        raise ApiError(401, "The current password is wrong.")
+    problem = security.password_problem(body.get("new") or "")
+    if problem:
+        raise ApiError(400, problem)
+    app.vault.change_password(body["new"])
+    return {"ok": True}
+
+
+@route("POST", "/api/security/2fa/begin", auth="elevated")
+def twofa_begin(req, body):
+    secret = pyotp.random_base32()
+    req.app.pending_totp = {"secret": secret, "for": req.token}
+    return {"qr": qr_data_uri(secret), "key": spaced(secret)}
+
+
+@route("POST", "/api/security/2fa/finish", auth="elevated")
+def twofa_finish(req, body):
+    p = req.app.pending_totp
+    if not p or p["for"] != req.token:
+        raise ApiError(400, "Start again.")
+    if not pyotp.TOTP(p["secret"]).verify(re.sub(r"\D", "", body.get("code") or ""), valid_window=1):
+        raise ApiError(400, "That code doesn't match the new authenticator. Use the newest code.")
+    req.app.vault.set_totp(p["secret"])
+    req.app.pending_totp = None
+    return {"ok": True}
+
+
+@route("POST", "/api/security/recovery", auth="elevated")
+def recovery(req, body):
+    codes = new_recovery_codes()
+    req.app.vault.set_recovery_codes(codes)
+    return {"recovery_codes": codes}
+
+
+@route("POST", "/api/security/devices/remove", auth="elevated")
+def device_remove(req, body):
+    req.app.vault.remove_device(str(body.get("id")))
+
+
+@route("POST", "/api/security/trust", auth="elevated")
+def device_trust(req, body):
+    req.app.vault.trust_this_device()
+
+
+@route("POST", "/api/security/setting", auth="elevated")
+def security_setting(req, body):
+    req.app.vault.set_setting("require_2fa_every_start", bool(body.get("require_2fa_every_start")))
+
+
+# ---------------------------------------------------------------- start
+def serve(cfg_path="config.yaml", port=None, ring=None, open_browser=True):
+    path = resolve_path(cfg_path)
+    if not path.exists():
+        shutil.copyfile(ROOT / "config.example.yaml", path)
+        print(f"Created {path.name} from config.example.yaml")
+    port = port or int(load_raw(cfg_path)["ui"].get("port", 8787))
+    app = App(cfg_path, port, ring)
+    # Docker sets BIDPILOT_HOST=0.0.0.0 inside the container; docker-compose publishes it on 127.0.0.1 only.
+    host = os.environ.get("BIDPILOT_HOST", "127.0.0.1")
+    try:
+        server = ThreadingHTTPServer((host, port), Handler)
+    except OSError:
+        raise SystemExit(f"Port {port} is in use. Close the other program or use: python -m bot ui --port 8788")
+    server.daemon_threads = True
+    server.app = app
+    app.server = server
+    url = f"http://127.0.0.1:{port}"
+    print(f"\n  BidPilot is running at {url}\n  (only this computer can open it). Press Ctrl+C to stop.\n")
+    if open_browser and not IN_DOCKER:
+        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping...")
+    finally:
+        app.shutdown()
+        server.server_close()
