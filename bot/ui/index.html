@@ -398,3 +398,403 @@ table.vt th{color:var(--muted);font-weight:600}
 .wfacts .meter{width:110px}
 .ticks{display:grid;margin:2px 0 8px}
 .tickrow{display:flex;align-items:center;gap:10px;padding:5px 0 4px;border-bottom:1px solid var(--rule-soft)}
+.tickrow:last-child{border-bottom:0}
+.tickrow input[type=checkbox]{width:18px;height:18px;accent-color:var(--ink);flex:none;margin:0}
+.tickrow .t{flex:1;min-width:0}
+.tickrow.done .t{color:var(--muted);text-decoration:line-through}
+.tickrow .due{color:var(--muted);font-size:.85rem;white-space:nowrap}
+.tickrow .x{border:0;background:none;color:var(--muted);cursor:pointer;font-size:1.1rem;line-height:1;padding:2px 6px;opacity:0}
+.tickrow:hover .x,.tickrow .x:focus{opacity:1}
+.addrow{display:flex;gap:8px;margin-top:6px}
+.win textarea{min-height:80px}
+
+/* portfolio */
+.pitems{display:grid;gap:10px}
+.pitem{background:var(--panel);border:1px solid var(--rule);border-radius:10px;padding:14px 18px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 14px;align-items:start}
+.pitem h3{font:700 1.35rem/1.1 var(--display);margin:0}
+.pitem p{margin:5px 0 0;color:var(--ink-2)}
+.pitem .meta{color:var(--muted);font-size:.86rem;display:flex;gap:6px 14px;flex-wrap:wrap;margin-top:6px;word-break:break-all}
+
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+@media (max-width:1180px){.board{grid-template-columns:repeat(2,minmax(0,1fr))}.bay.sent{grid-column:1 / -1}.cols3{grid-template-columns:1fr 1fr}}
+@media (max-width:900px){
+  .shell{grid-template-columns:1fr}
+  .rail{position:static;height:auto;flex-direction:row;align-items:center;overflow-x:auto;border-right:0;border-bottom:1px solid var(--rule);padding:10px}
+  .brand{padding:0 10px 0 4px}.brand .word{font-size:1.5rem}
+  .nav{display:flex}.nav a{white-space:nowrap}.nav a span.lbl{display:none}
+  .rail .bottom{margin:0 0 0 auto;display:flex;border:0;padding:0}.rail .bottom span.lbl{display:none}
+  .main{padding:18px 16px 60px}
+  .board,.review,.cols,.cols3,.modes,.groups,.win .wgrid{grid-template-columns:1fr}
+  .kpis{grid-template-columns:1fr}
+  .meters{grid-template-columns:minmax(0,1fr) max-content}.mrow .mbar{grid-column:1 / -1;grid-row:2;margin-top:6px}
+  .status{grid-template-columns:auto minmax(0,1fr)}.status .actions{grid-row:auto;grid-column:1 / -1;justify-content:flex-start}
+  .status .lines div{white-space:normal}.keyrow{grid-template-columns:1fr}.keyrow .acts{justify-content:flex-start}
+  .review .list{position:static;max-height:none}
+  .page-title{font-size:2.2rem}
+}
+</style>
+</head>
+<body>
+<div id="app"><div class="gate"><p class="muted">Loading BidPilot…</p></div></div>
+<div id="toasts" role="status" aria-live="polite"></div>
+<script nonce="{{NONCE}}">
+"use strict";
+(() => {
+// ------------------------------------------------------------------ helpers
+const $ = (s, el = document) => el.querySelector(s);
+const PROPS = new Set(["value", "checked", "disabled", "selected", "readOnly", "indeterminate"]);
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === "class") el.className = v;
+    else if (k === "on") for (const [ev, fn] of Object.entries(v)) el.addEventListener(ev, fn);
+    else if (PROPS.has(k)) el[k] = v;
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat(Infinity)) {
+    if (kid === null || kid === undefined || kid === false) continue;
+    el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+const NS = "http://www.w3.org/2000/svg";
+const ICONS = {
+  today: ["M4 6h16", "M4 12h16", "M4 18h11"],
+  review: ["M4 20h4L18.5 9.5a2.8 2.8 0 0 0-4-4L4 16v4z", "M13.5 6.5l4 4"],
+  messages: ["M4 5.5h16v10.5H10l-4.5 3.5V16H4z", "M8 9.5h8", "M8 12.5h5"],
+  projects: ["M9 6h11", "M9 12h11", "M9 18h11", "M4.5 6h.01", "M4.5 12h.01", "M4.5 18h.01"],
+  sources: ["M5 13a7 7 0 0 1 14 0", "M8.5 13a3.5 3.5 0 0 1 7 0", "M12 13v8"],
+  settings: ["M4 7h9", "M17 7h3", "M4 17h3", "M11 17h9", "M15 5v4", "M9 15v4"],
+  profile: ["M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8z", "M4.5 20a7.5 7.5 0 0 1 15 0"],
+  security: ["M12 3l8 3v6c0 4.8-3.4 7.9-8 9-4.6-1.1-8-4.2-8-9V6l8-3z", "M9 12l2 2 4-4"],
+  log: ["M4 5h16v14H4z", "M8 9.5l2.5 2.5L8 14.5", "M13 15h3.5"],
+  lock: ["M6 11h12v9H6z", "M8.5 11V8a3.5 3.5 0 0 1 7 0v3"],
+  power: ["M12 3v8", "M6.6 6.6a7.5 7.5 0 1 0 10.8 0"],
+  theme: ["M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z", "M12 3.5v17", "M12 8l4.5-3", "M12 13l7-4", "M12 18l7.5-4.5"],
+  check: ["M5 12.5l4.2 4.2L19 7"],
+  alert: ["M12 7v6", "M12 17h.01"],
+  external: ["M14 4h6v6", "M20 4l-9 9", "M18 14v6H4V6h6"],
+  link: ["M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1", "M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"],
+  refresh: ["M20 11.5a8 8 0 1 1-2.4-5.7", "M20 4.5V10h-5.5"],
+  close: ["M6 6l12 12", "M18 6L6 18"],
+  results: ["M5 20V11", "M12 20V5", "M19 20v-6", "M3.5 20h17"],
+  wins: ["M6 21V4", "M6 4.5h11l-2.2 4 2.2 4H6"],
+  portfolio: ["M4 8h16v11H4z", "M9 8V5.5h6V8", "M4 13h16"],
+};
+function icon(name) {
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("class", "i");
+  svg.setAttribute("aria-hidden", "true");
+  for (const d of ICONS[name] || []) {
+    const p = document.createElementNS(NS, "path");
+    p.setAttribute("d", d);
+    svg.append(p);
+  }
+  return svg;
+}
+function mark() {
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 32 32");
+  svg.setAttribute("class", "mark");
+  svg.setAttribute("aria-hidden", "true");
+  const r = document.createElementNS(NS, "rect");
+  for (const [k, v] of Object.entries({width: 32, height: 32, rx: 8, fill: "var(--ink)"})) r.setAttribute(k, v);
+  const p = document.createElementNS(NS, "path");
+  p.setAttribute("d", "M8.5 22L16 9l7.5 13-7.5-4z");
+  p.setAttribute("fill", "var(--signal)");
+  svg.append(r, p);
+  return svg;
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const fill = (el, ...kids) => el.replaceChildren(...kids.flat(Infinity).filter(k => k !== null && k !== undefined && k !== false));
+const parseTs = s => (s ? new Date(s) : null);
+function ago(s) {
+  const t = parseTs(s);
+  if (!t || isNaN(t)) return "";
+  const sec = (Date.now() - t) / 1000;
+  if (sec < 50) return "just now";
+  if (sec < 3600) return `${Math.max(1, Math.round(sec / 60))} min ago`;
+  const now = new Date();
+  const hm = t.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+  if (t.toDateString() === now.toDateString()) return hm;
+  return `${t.toLocaleDateString([], {month: "short", day: "numeric"})}, ${hm}`;
+}
+const clock = s => { const t = parseTs(s); return t && !isNaN(t) ? t.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}) : ""; };
+const words = t => (t.trim().match(/\S+/g) || []).length;
+
+const STATUS = {
+  queued: ["Queued", ""], matched: ["Matched", ""], awaiting: ["Waiting for you", "wait"],
+  "dry-run": ["Draft (dry run)", "draft"], submitted: ["Sent", "sent"], "send-failed": ["Send failed", "problem"],
+  "draft-failed": ["Couldn't draft", "problem"], "cap-reached": ["Daily limit reached", "draft"],
+  "no-bid-button": ["No bid button", "draft"], skipped: ["Skipped", ""], "skipped-by-you": ["Skipped by you", ""],
+  error: ["Error", "problem"],
+};
+const SOURCE = {telegram: "Telegram", search: "Search", manual: "Pasted link", freelancer: "Freelancer.com", freelas99: "99Freelas search"};
+const SITE = {workana: "Workana", freelancer: "Freelancer.com", freelas99: "99Freelas"};
+const isScam = p => p.scam_risk === "medium" || p.scam_risk === "high";
+const outcomeChip = p => isScam(p) && p.status !== "submitted" ? h("span", {class: "chip problem"}, "Possible scam") : p.outcome === "hired" ? h("span", {class: "chip sent"}, "Hired") : p.outcome === "replied" ? h("span", {class: "chip sent"}, "Client answered") : chip(p.status);
+const MODES = {
+  "dry-run": ["Dry run", "Fills the form and shows you the draft. Never sends."],
+  approve: ["Approve", "Drafts wait in Review until you click Send proposal."],
+  auto: ["Auto", "Sends matching proposals by itself, within your daily limit."],
+};
+const chip = status => { const [label, cls] = STATUS[status] || [status, ""]; return h("span", {class: `chip ${cls}`}, label); };
+
+// ------------------------------------------------------------------ API
+class ApiError extends Error { constructor(msg, status, data) { super(msg); this.status = status; this.data = data; } }
+async function api(path, body) {
+  const opts = {method: body === undefined ? "GET" : "POST", headers: {"X-BidPilot": "1"}, credentials: "same-origin"};
+  if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+  let r;
+  try { r = await fetch(path, opts); } catch (e) { throw new ApiError("Can't reach BidPilot. Is it still running?", 0, {}); }
+  let data = {};
+  try { data = await r.json(); } catch (e) { /* not JSON */ }
+  if (r.status === 401 && data.auth === false) { showLock(); throw new ApiError(data.error || "Please log in.", 401, data); }
+  if (r.status === 403 && data.elevate) { await askCode(); return api(path, body); }
+  if (!r.ok) throw new ApiError(data.error || `Something went wrong (${r.status}).`, r.status, data);
+  return data;
+}
+function toast(text, kind) {
+  const t = h("div", {class: `toast ${kind || ""}`}, text);
+  $("#toasts").append(t);
+  setTimeout(() => t.remove(), kind === "error" ? 7000 : 3800);
+}
+async function act(btn, fn, okText) {
+  if (btn) btn.disabled = true;
+  try { const r = await fn(); if (okText) toast(okText); return r; }
+  catch (e) { if (e.status !== 401) toast(e.message, "error"); throw e; }
+  finally { if (btn) btn.disabled = false; }
+}
+const quietly = p => p.catch(() => {});
+
+// ------------------------------------------------------------------ overlays
+function modal(content, {wide, mid} = {}) {
+  const box = h("div", {class: `box${wide ? " wide" : mid ? " mid" : ""}`, role: "dialog", "aria-modal": "true"}, content);
+  const m = h("div", {class: "modal"}, box);
+  const close = () => { m.remove(); document.removeEventListener("keydown", esc); };
+  const esc = e => { if (e.key === "Escape") close(); };
+  m.addEventListener("click", e => { if (e.target === m) close(); });
+  document.addEventListener("keydown", esc);
+  document.body.append(m);
+  // the first field gets the focus, unless you've already clicked into one (typing must not jump fields)
+  setTimeout(() => { if (box.contains(document.activeElement)) return; const f = box.querySelector("input,textarea,button.primary,button"); if (f) f.focus(); }, 30);
+  return close;
+}
+let codePromise = null;
+function askCode(reason) {
+  if (codePromise) return codePromise;
+  codePromise = new Promise((resolve, reject) => {
+    const input = h("input", {type: "text", class: "code", inputmode: "numeric", autocomplete: "one-time-code", maxlength: "11", "aria-label": "2FA code"});
+    const err = h("p", {class: "help", style: "color:var(--problem);min-height:1.3em"});
+    let done = false;
+    const submit = async e => {
+      e.preventDefault();
+      try { await api("/api/elevate", {code: input.value}); done = true; close(); resolve(); }
+      catch (x) { err.textContent = x.message; input.select(); }
+    };
+    const close = modal(h("form", {on: {submit}},
+      h("h2", {}, "Confirm it's you"),
+      h("p", {class: "muted"}, reason || "Enter the 6-digit code from your authenticator app. Keys and logins stay unlocked for 5 minutes."),
+      h("div", {class: "field"}, input, err),
+      h("div", {class: "row end"},
+        h("button", {type: "button", class: "btn quiet", on: {click: () => close()}}, "Cancel"),
+        h("button", {type: "submit", class: "btn primary"}, "Confirm"))));
+    const obs = new MutationObserver(() => { if (!document.body.contains(input)) { obs.disconnect(); codePromise = null; if (!done) reject(new ApiError("Cancelled.", 0, {})); } });
+    obs.observe(document.body, {childList: true});
+  });
+  return codePromise;
+}
+function closeDrawer() { document.querySelectorAll(".scrim,.drawer").forEach(x => x.remove()); }
+function drawer(content) {
+  closeDrawer();
+  const scrim = h("div", {class: "scrim", on: {click: closeDrawer}});
+  const d = h("aside", {class: "drawer", role: "dialog", "aria-modal": "true"},
+    h("div", {class: "row"}, h("span", {class: "spacer"}),
+      h("button", {class: "btn quiet", type: "button", "aria-label": "Close", on: {click: closeDrawer}}, icon("close"))),
+    content);
+  document.body.append(scrim, d);
+  d.querySelector("button").focus();
+}
+document.addEventListener("keydown", e => { if (e.key === "Escape" && $(".drawer") && !$(".modal")) closeDrawer(); });
+function lightbox(src) { modal(h("img", {src, alt: "Screenshot of the Workana proposal form"}), {wide: true}); }
+
+// ------------------------------------------------------------------ app state
+let S = null, current = "today", pollTimer = null, dirty = false, lastHash = location.hash, secToken = null, logToken = null;
+const seenIncoming = new Set();
+let firstBoard = true;
+
+const NAV = [["today", "Today"], ["review", "Review"], ["messages", "Messages"], ["projects", "Projects"], ["wins", "Won projects"],
+  ["results", "Results"], ["sources", "Job sources"], ["settings", "Settings"], ["profile", "Profile"], ["portfolio", "Portfolio"],
+  ["security", "Keys & security"], ["log", "Log"]];
+const ICON_FOR = {today: "today", review: "review", messages: "messages", projects: "projects", wins: "wins", results: "results",
+  sources: "sources", settings: "settings", profile: "profile", portfolio: "portfolio", security: "security", log: "log"};
+
+function themeCycle() {
+  const order = ["auto", "light", "dark"];
+  let t = "auto";
+  try { t = localStorage.getItem("bp-theme") || "auto"; } catch (e) {}
+  t = order[(order.indexOf(t) + 1) % 3];
+  try { localStorage.setItem("bp-theme", t); } catch (e) {}
+  applyTheme(t);
+  toast(`Theme: ${t === "auto" ? "same as your system" : t}`);
+}
+function applyTheme(t) {
+  if (!t) { try { t = localStorage.getItem("bp-theme"); } catch (e) {} }
+  if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+  else delete document.documentElement.dataset.theme;
+}
+
+// ------------------------------------------------------------------ boot, lock, setup
+async function boot() {
+  applyTheme();
+  try {
+    const b = await api("/api/bootstrap");
+    if (!b.vault_exists) return showSetup();
+    if (!b.authenticated) return showLock();
+    showShell();
+  } catch (e) {
+    $("#app").replaceChildren(h("div", {class: "gate"}, h("p", {}, e.message)));
+  }
+}
+function gate(card, wide) {
+  stopPolling();
+  closeDrawer();
+  $("#app").replaceChildren(h("div", {class: "gate"}, h("div", {class: `card${wide ? " wide" : ""}`},
+    h("div", {class: "brandline"}, mark(), h("span", {class: "word"}, "BidPilot")), card)));
+}
+function showLock(msg) {
+  S = null;
+  const pw = h("input", {type: "password", id: "pw", autocomplete: "current-password", required: true});
+  const code = h("input", {type: "text", id: "code", class: "code", inputmode: "numeric", autocomplete: "one-time-code"});
+  const trust = h("input", {type: "checkbox", id: "trust"});
+  const codeBox = h("div", {hidden: true},
+    h("div", {class: "field"}, h("label", {for: "code"}, "2FA code"), code,
+      h("span", {class: "help", id: "codehelp"}, "Enter the 6-digit code from your authenticator app, or a recovery code.")),
+    h("label", {class: "check-line", id: "trustline"}, trust, h("span", {}, "Trust this computer, so next time only the password is needed here")));
+  const err = h("p", {class: "err", role: "alert"}, msg || "");
+  const btn = h("button", {class: "btn primary", type: "submit"}, "Unlock");
+  const submit = async e => {
+    e.preventDefault();
+    err.textContent = "";
+    btn.disabled = true;
+    btn.textContent = "Checking…";
+    try {
+      const r = await api("/api/login", {password: pw.value, code: codeBox.hidden ? "" : code.value, trust: trust.checked});
+      if (r.need_2fa) {
+        codeBox.hidden = false;
+        $("#trustline", codeBox).hidden = r.trusted;
+        if (r.trusted) $("#codehelp", codeBox).textContent = "2FA is on for every start. Enter the code from your authenticator app.";
+        code.focus();
+        return;
+      }
+      showShell();
+      if (r.message) toast(r.message);
+    } catch (x) { err.textContent = x.message; }
+    finally { btn.disabled = false; btn.textContent = "Unlock"; }
+  };
+  gate(h("form", {on: {submit}},
+    h("h1", {}, "Unlock BidPilot"),
+    h("p", {class: "muted"}, "Your keys and logins are encrypted. Enter your master password to open them."),
+    h("div", {class: "field"}, h("label", {for: "pw"}, "Master password"), pw),
+    codeBox, err,
+    h("div", {class: "row"}, btn),
+    h("details", {class: "help", style: "margin-top:20px"},
+      h("summary", {style: "cursor:pointer"}, "Forgot the password?"),
+      h("p", {style: "margin-top:8px"}, "It can't be recovered: that's what keeps a stolen copy useless. Stop BidPilot, delete vault.json and session.enc in the BidPilot folder, start it again and set it up with new keys."))));
+  setTimeout(() => pw.focus(), 30);
+}
+
+function showSetup() {
+  const st = {step: 1, password: "", keys: {}};
+  const steps = ["Master password", "Authenticator app", "Keys", "Recovery codes"];
+  const render = () => {
+    const head = [h("div", {class: "stepper"}, steps.map((_, i) => h("span", {class: i < st.step ? "done" : ""}))),
+      h("p", {class: "steplabel"}, `Step ${st.step} of 4: ${steps[st.step - 1]}`)];
+    gate(h("div", {}, head, STEP[st.step]()), true);
+  };
+  const STEP = {
+    1: () => {
+      const a = h("input", {type: "password", id: "p1", autocomplete: "new-password"});
+      const b = h("input", {type: "password", id: "p2", autocomplete: "new-password"});
+      const err = h("p", {class: "err"});
+      return h("form", {on: {submit: e => {
+        e.preventDefault();
+        if (a.value.length < 12) return (err.textContent = "Use at least 12 characters.");
+        if (new Set(a.value).size < 6) return (err.textContent = "Too easy to guess. Try another.");
+        if (a.value !== b.value) return (err.textContent = "The two passwords don't match.");
+        st.password = a.value; st.step = 2; render();
+      }}},
+        h("h1", {}, "Set up BidPilot"),
+        h("p", {class: "muted"}, "Your API keys, Telegram login and Workana login will be stored encrypted on this computer, opened with a master password. A phrase of 4 or 5 random words is strong and easy to remember."),
+        h("div", {class: "field"}, h("label", {for: "p1"}, "Master password"), a),
+        h("div", {class: "field"}, h("label", {for: "p2"}, "Type it again"), b),
+        h("p", {class: "help"}, "There's no way to recover a forgotten master password."),
+        err, h("button", {class: "btn primary", type: "submit"}, "Continue"));
+    },
+    2: () => {
+      const wrap = h("div", {}, h("p", {class: "muted"}, "Preparing…"));
+      api("/api/setup/begin", {}).then(r => {
+        const code = h("input", {type: "text", class: "code", inputmode: "numeric", autocomplete: "one-time-code", id: "c"});
+        const err = h("p", {class: "err"});
+        wrap.replaceChildren(h("form", {on: {submit: async e => {
+          e.preventDefault();
+          try { await api("/api/setup/verify", {code: code.value}); st.step = 3; render(); }
+          catch (x) { err.textContent = x.message; }
+        }}},
+          h("h1", {}, "Add BidPilot to your authenticator"),
+          h("p", {class: "muted"}, "Scan this code with Google Authenticator, Microsoft Authenticator, Authy or 1Password. You'll need a code from it to open your keys and to use BidPilot on a new computer."),
+          h("img", {class: "qr", src: r.qr, alt: "QR code for your authenticator app"}),
+          h("p", {class: "help"}, "Can't scan it? Choose “Enter a setup key” in the app and type:"),
+          h("p", {}, h("span", {class: "key-text"}, r.key)),
+          h("div", {class: "field", style: "margin-top:14px"}, h("label", {for: "c"}, "Code shown in the app"), code),
+          err, h("button", {class: "btn primary", type: "submit"}, "Verify code")));
+        code.focus();
+      }).catch(e => { wrap.replaceChildren(h("p", {class: "err"}, e.message)); });
+      return wrap;
+    },
+    3: () => {
+      const KEYS = [["anthropic_api_key", "Anthropic API key", "Claude reads projects and writes your proposals. Starts with sk-ant-."],
+        ["telegram_api_id", "Telegram API ID", "For reading the job channel with your account. Free from my.telegram.org, under API development tools."],
+        ["telegram_api_hash", "Telegram API hash", "From the same page as the API ID."],
+        ["humanizer_api_key", "Humanizer API key", "Optional."],
+        ["telegram_bot_token", "Telegram alert bot token", "Optional: your own bot from @BotFather, for alerts and Send/Skip buttons on your phone."]];
+      const inputs = {};
+      const err = h("p", {class: "err"});
+      const btn = h("button", {class: "btn primary", type: "submit"}, "Finish setup");
+      return h("form", {on: {submit: async e => {
+        e.preventDefault();
+        btn.disabled = true; btn.textContent = "Encrypting…";
+        const keys = {};
+        for (const [k, el] of Object.entries(inputs)) if (el.value.trim()) keys[k] = el.value.trim();
+        try {
+          const r = await api("/api/setup/finish", {password: st.password, keys, trust: $("#trustset").checked});
+          st.codes = r.recovery_codes; st.password = ""; st.step = 4; render();
+        } catch (x) { err.textContent = x.message; btn.disabled = false; btn.textContent = "Finish setup"; }
+      }}},
+        h("h1", {}, "Add your keys"),
+        h("p", {class: "muted"}, "Leave any you don't have yet empty. You can add or change them later in Keys & security."),
+        KEYS.map(([k, label, help]) => {
+          inputs[k] = h("input", {type: "password", id: k, autocomplete: "off", spellcheck: "false"});
+          return h("div", {class: "field"}, h("label", {for: k}, label), inputs[k], h("span", {class: "help"}, help));
+        }),
+        h("label", {class: "check-line"}, h("input", {type: "checkbox", id: "trustset", checked: true}),
+          h("span", {}, "Trust this computer, so BidPilot opens here with just the password")),
+        err, btn);
+    },
+    4: () => {
+      const text = st.codes.join("\n");
+      const saved = h("input", {type: "checkbox", id: "saved"});
+      const go = h("button", {class: "btn primary", type: "button", disabled: true, on: {click: () => { showShell(); location.hash = "#/today"; }}}, "Open BidPilot");
+      saved.addEventListener("change", () => { go.disabled = !saved.checked; });
+      return h("div", {},
+        h("h1", {}, "Save your recovery codes"),
+        h("p", {class: "muted"}, "If you lose your phone, each code works once instead of a 2FA code. Keep them in a password manager or on paper. They won't be shown again."),
+        h("div", {class: "codes"}, st.codes.map(c => h("span", {}, c))),
+        h("div", {class: "row", style: "margin-bottom:14px"},
+          h("button", {class: "btn", type: "button", on: {click: () => { navigator.clipboard.writeText(text).then(() => toast("Codes copied.")); }}}, "Copy"),
+          h("button", {class: "btn", type: "button", on: {click: () => download("bidpilot-recovery-codes.txt", text)}}, "Download")),
+        h("label", {class: "check-line"}, saved, h("span", {}, "I've saved my recovery codes")),
+        go);
+    },
