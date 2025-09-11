@@ -798,3 +798,403 @@ function showSetup() {
         h("label", {class: "check-line"}, saved, h("span", {}, "I've saved my recovery codes")),
         go);
     },
+  };
+  render();
+}
+function download(name, text) {
+  const url = URL.createObjectURL(new Blob([text + "\n"], {type: "text/plain"}));
+  const a = h("a", {href: url, download: name});
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ------------------------------------------------------------------ shell & routing
+function showShell() {
+  const nav = NAV.map(([id, label]) => h("a", {href: `#/${id}`, "data-id": id},
+    icon(ICON_FOR[id]), h("span", {class: "lbl"}, label), id === "review" || id === "messages" ? h("span", {class: "count", hidden: true}) : null));
+  $("#app").replaceChildren(h("div", {class: "shell"},
+    h("aside", {class: "rail"},
+      h("a", {class: "brand", href: "#/today"}, mark(), h("span", {class: "word"}, "BidPilot")),
+      h("nav", {class: "nav", "aria-label": "Main"}, nav),
+      h("div", {class: "bottom"},
+        h("button", {type: "button", on: {click: themeCycle}}, icon("theme"), h("span", {class: "lbl"}, "Theme")),
+        h("button", {type: "button", on: {click: lockNow}}, icon("lock"), h("span", {class: "lbl"}, "Lock")),
+        h("button", {type: "button", on: {click: quitApp}}, icon("power"), h("span", {class: "lbl"}, "Quit BidPilot")))),
+    h("main", {class: "main", id: "main"})));
+  firstBoard = true;
+  startPolling();
+  route();
+}
+async function lockNow() { await quietly(api("/api/logout", {})); showLock(); }
+function quitApp() {
+  const close = modal(h("div", {},
+    h("h2", {}, "Quit BidPilot?"),
+    h("p", {class: "muted"}, "The bot stops checking and applying, and this page stops working. Start it again with: python -m bot ui"),
+    h("div", {class: "row end"},
+      h("button", {class: "btn quiet", type: "button", on: {click: () => close()}}, "Cancel"),
+      h("button", {class: "btn primary", type: "button", on: {click: async () => {
+        close();
+        await quietly(api("/api/quit", {}));
+        stopPolling();
+        $("#app").replaceChildren(h("div", {class: "gate"}, h("div", {class: "card"},
+          h("div", {class: "brandline"}, mark(), h("span", {class: "word"}, "BidPilot")),
+          h("h1", {}, "BidPilot stopped"),
+          h("p", {class: "muted"}, "You can close this tab. To start again, run: python -m bot ui"))));
+      }}}, "Quit"))));
+}
+function route() {
+  const hash = location.hash || "#/today";
+  const name = hash.replace(/^#\/?/, "").split("?")[0] || "today";
+  if (dirty && hash !== lastHash) {
+    if (!confirm("You have unsaved changes. Leave without saving?")) { history.replaceState(null, "", lastHash); return; }
+  }
+  dirty = false;
+  lastHash = hash;
+  current = PAGES[name] ? name : "today";
+  closeDrawer();
+  document.querySelectorAll(".nav a").forEach(a => { if (a.dataset.id === current) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); });
+  const main = $("#main");
+  if (!main) return;
+  // each visit renders into a fresh container: a slow, older render can't overwrite a newer page
+  const view = h("div", {class: "view"}, h("p", {class: "loading"}, "Loading…"));
+  main.replaceChildren(view);
+  firstBoard = true;
+  PAGES[current](view).catch(e => { if (e.status !== 401) fill(view, h("div", {class: "callout bad"}, e.message)); });
+  window.scrollTo(0, 0);
+}
+window.addEventListener("hashchange", route);
+window.addEventListener("beforeunload", e => { if (dirty) { e.preventDefault(); e.returnValue = ""; } });
+const params = () => new URLSearchParams((location.hash.split("?")[1]) || "");
+
+function startPolling() { stopPolling(); poll(); }
+function stopPolling() { clearTimeout(pollTimer); pollTimer = null; }
+async function poll() {
+  clearTimeout(pollTimer);
+  try {
+    S = await api("/api/state");
+    updateNav();
+    if (current === "today" && $("#board")) updateToday();
+    autoConnect();
+  } catch (e) { if (e.status === 401) return; }
+  pollTimer = setTimeout(poll, document.hidden ? 10000 : 3000);
+}
+function updateNav() {
+  if (!S) return;
+  for (const [id, n] of [["review", S.board.needs.length], ["messages", (S.replies_needs || []).length]]) {
+    const c = $(`.nav a[data-id=${id}] .count`);
+    if (!c) continue;
+    c.hidden = !n;
+    c.textContent = n;
+  }
+}
+
+// ------------------------------------------------------------------ shared pieces
+function strip(p, {onClick, selected, side = true, source = true} = {}) {
+  const checking = S && S.bot.current && S.bot.current === p.slug;
+  const minScore = (S && S.min_score) || 70;
+  const hasScore = p.score !== null && p.score !== undefined;
+  const caption = hasScore ? "match" : checking ? "checking" : (STATUS[p.status] || [p.status])[0].toLowerCase();
+  const needs = ["awaiting", "dry-run", "send-failed", "cap-reached", "draft-failed"].includes(p.status);
+  const cells = [];
+  if (p.budget) cells.push(h("span", {}, p.budget));
+  if (p.bids !== null && p.bids !== undefined) cells.push(h("span", {}, `${p.bids} bids`));
+  if (p.safety !== null && p.safety !== undefined) cells.push(h("span", {}, `safety ${p.safety}`));
+  if (source) cells.push(h("span", {}, SOURCE[p.source] || "Link"));
+  else if (p.platform && p.platform !== "workana") cells.unshift(h("span", {}, SITE[p.platform] || p.platform));
+  if (!side && p.status) cells.push(h("span", {class: "st"}, (STATUS[p.status] || [p.status])[0]));
+  return h("button", {type: "button", class: `strip src-${p.source || "manual"}${checking ? " checking" : ""}`,
+      "aria-current": selected ? "true" : null, on: {click: () => (onClick ? onClick(p) : openProject(p.id))}},
+    h("span", {class: "edge"}),
+    h("span", {class: "score"}, h("b", {class: hasScore && p.score < minScore ? "low" : ""}, hasScore ? p.score : "–"), h("small", {}, caption)),
+    h("span", {class: "body"}, h("span", {class: "title", title: p.title || p.slug}, p.title || p.slug), h("span", {class: "cells"}, cells),
+      side && needs ? h("span", {class: "stline"}, chip(p.status)) : null),
+    side ? h("span", {class: "side"}, h("span", {}, ago(p.status === "queued" ? p.created_at : p.updated_at))) : null);
+}
+function safetyNote(ev) {
+  const sf = ev.safety, level = S && S.safety_level != null ? S.safety_level : 70;
+  if (!sf) {      // checked before BidPilot had safety scores
+    const flags = (ev.red_flags || []).map(f => typeof f === "string" ? f : `${f.flag} (${f.severity})`);
+    return flags.length ? h("div", {class: "callout warn"}, "Red flags: ", flags.join("; ")) : null;
+  }
+  return h("div", {class: `callout${sf.score < level ? " warn" : ""}`},
+    h("b", {}, `Safety ${sf.score}/100`),
+    sf.score < level ? ` is below your safety level (${level}), so BidPilot doesn't send it by itself.` : sf.lost.length ? "" : ": nothing found.",
+    sf.lost.length ? h("ul", {class: "lost"}, sf.lost.map(x => h("li", {}, `−${x.points} ${x.why}`))) : null);
+}
+function facts(p) {
+  const ev = p.evaluation || {};
+  const items = [[ev.score ?? p.score ?? "–", "match"], [ev.safety ? ev.safety.score : "–", "safety"], [ev.budget_text || "–", "budget"],
+    [ev.existing_bids ?? "–", "bids so far"], [(ev.language || "–").toUpperCase(), "language"], [SOURCE[p.source] || "Link", "found via"]];
+  return h("div", {class: "facts"}, items.map(([v, l]) => h("div", {}, h("b", {}, v), h("small", {}, l))));
+}
+async function openProject(id) {
+  let p;
+  try { p = await api(`/api/projects/${id}`); } catch (e) { return toast(e.message, "error"); }
+  const ev = p.evaluation || {};
+  const shots = Object.entries(p.screenshots || {}).filter(([, ok]) => ok).map(([k]) => k);
+  const needs = ["awaiting", "dry-run", "send-failed", "cap-reached"].includes(p.status);
+  const q = (p.draft && p.draft.quality) || {};
+  const markHired = p.status === "submitted" && p.outcome !== "hired" && !p.has_win ? h("button", {class: "btn", type: "button", on: {click: e => {
+    act(e.currentTarget, () => api(`/api/projects/${p.id}/hired`, {}), "Planning the project. It appears in Won projects in a moment.");
+  }}}, "I was hired for this") : null;
+  drawer(h("div", {},
+    h("div", {class: "row"}, outcomeChip(p), p.platform !== "workana" ? h("span", {class: "sitetag"}, p.site) : null,
+      h("span", {class: "muted small"}, `Updated ${ago(p.updated_at)}`)),
+    h("h2", {}, p.title || p.slug),
+    h("a", {class: "btn small", href: p.url, target: "_blank", rel: "noopener noreferrer"}, icon("external"), `Open on ${p.site || "Workana"}`),
+    facts(p),
+    p.note && p.status !== "submitted" ? h("div", {class: `callout ${STATUS[p.status] && STATUS[p.status][1] === "problem" ? "bad" : ""}`}, p.note) : null,
+    ev.reasons ? h("p", {class: "why"}, h("b", {}, "Why: "), ev.reasons) : null,
+    safetyNote(ev),
+    isScam(p) ? h("div", {class: "callout bad"}, h("b", {}, "Possible scam. "), (ev.scam_signals || []).join("; ") || "Scam signs in the post.",
+      " Don't contact or pay anyone outside Workana. If you agree, report the project on Workana.") : null,
+    p.pool === "extra" ? h("p", {class: "help"}, "Sent with an extra connect (your weekly ones were used up).") : null,
+    p.feed_text ? h("details", {class: "post"}, h("summary", {}, "Telegram post"), h("pre", {}, p.feed_text)) : null,
+    p.draft ? h("div", {}, h("h3", {class: "sec-title", style: "margin-top:18px"}, p.status === "submitted" ? "Proposal sent" : "Draft"),
+      h("pre", {class: "pre"}, p.draft.proposal_text || ""),
+      q.score !== undefined && q.score !== null ? h("p", {class: "help", style: "margin-top:8px"}, qualityLine(p.draft)) : null,
+      p.draft.notes ? h("p", {class: "help", style: "margin-top:8px"}, `Notes from Claude: ${p.draft.notes}`) : null) : null,
+    shots.length ? h("div", {class: "shots"}, shots.map(k => {
+      const src = `/api/projects/${p.id}/screenshot/${k}`;
+      return h("button", {type: "button", "aria-label": `Screenshot: ${k}`, on: {click: () => lightbox(src)}}, h("img", {src, alt: ""}));
+    })) : null,
+    h("div", {class: "send-row"},
+      needs ? h("a", {class: "btn primary", href: `#/review?id=${p.id}`, on: {click: closeDrawer}}, "Open in Review") : null,
+      markHired,
+      p.has_win ? h("a", {class: "btn", href: "#/wins", on: {click: closeDrawer}}, "Open in Won projects") : null,
+      p.status === "submitted" || p.status === "queued" ? null : [
+        !p.draft ? h("button", {class: "btn primary", type: "button", on: {click: e => act(e.currentTarget, () => api(`/api/projects/${p.id}/write`, {}), "Writing the proposal. It waits for you in Review.")}}, "Write a proposal") : null,
+        h("button", {class: "btn", type: "button", on: {click: e => act(e.currentTarget, () => api(`/api/projects/${p.id}/retry`, {}), "Checking it again.")}}, "Check again")]),
+    p.status === "submitted" || p.status === "queued" || p.draft ? null :
+      h("p", {class: "help", style: "margin-top:8px"}, "Write a proposal: BidPilot writes it even though it didn't pick this project, and it waits for you in Review. Check again: BidPilot reads it again and follows your rules.")));
+}
+function qualityLine(d) {
+  const q = d.quality || {};
+  const bits = [`Checked before sending: quality ${q.score}/100${q.revised ? ", after one rewrite" : ""}.`];
+  if (q.similar && q.similar.title && q.similar.score >= 0.2) bits.push(`${Math.round(100 * q.similar.score)}% alike with your proposal for “${q.similar.title}”.`);
+  if (d.suggested_price_usd) bits.push(`Suggested price: about $${d.suggested_price_usd}.`);
+  return bits.join(" ");
+}
+function checkLinkDialog() {
+  const url = h("input", {type: "url", id: "joburl", placeholder: "https://www.workana.com/job/…  or Freelancer.com / 99Freelas"});
+  const send = async write => {
+    try {
+      await api("/api/apply", {url: url.value, write});
+      close();
+      toast(write ? "Added. BidPilot writes the proposal: it waits for you in Review." : "Added. BidPilot checks it and follows your rules and mode.");
+    } catch (e) { toast(e.message, "error"); }
+  };
+  const close = modal(h("div", {},
+    h("h2", {}, "Check a project"),
+    h("p", {class: "muted"}, "Paste a project link from Workana, Freelancer.com or 99Freelas. BidPilot reads it and scores it against your profile."),
+    h("div", {class: "field"}, h("label", {for: "joburl"}, "Project link"), url),
+    h("p", {class: "help"}, "Write a proposal: BidPilot writes it whatever its checks say, and it waits for you in Review. Check it: BidPilot follows your rules and your sending mode."),
+    h("div", {class: "row end"},
+      h("button", {class: "btn quiet", type: "button", on: {click: () => close()}}, "Cancel"),
+      h("button", {class: "btn", type: "button", on: {click: () => send(false)}}, "Check it"),
+      h("button", {class: "btn primary", type: "button", on: {click: () => send(true)}}, "Write a proposal"))));
+}
+function workanaLogin() {
+  if (S && S.bot && S.bot.in_docker) return siteLogin("workana");
+  const has = !!connectorVersion();
+  const note = h("p", {class: "help", role: "status", style: "min-height:1.4em"});
+  const say = sayIn(note);
+  const mine = h("button", {class: `btn${has ? " primary" : ""}`, type: "button"}, "Use this browser's login");
+  const theirs = h("button", {class: `btn${has ? "" : " primary"}`, type: "button", on: {click: () => { close(); siteLogin("workana"); }}}, "Log in in BidPilot's window");
+  const busy = on => { mine.disabled = theirs.disabled = on; };
+  const alive = () => document.body.contains(box);
+  mine.addEventListener("click", async () => {
+    if (!connectorVersion()) return connectorHelp();
+    busy(true); say("");
+    let req;
+    try { req = await openForConnector("login"); }
+    catch (x) { say(x.message, true); return busy(false); }
+    say(tabNote("A Workana tab opened in this browser. Click “Send to BidPilot” there. If Workana asks you to log in first, do it in that tab.", req.open));
+    const got = await waitForConnector(req.code, alive);
+    if (!got) return;
+    if (got.state !== "received") { say(got.state === "expired" ? "That took too long. Try again." : "BidPilot didn't hear from the connector. Try again.", true); return busy(false); }
+    say("Got it. Checking the login in BidPilot's browser…");
+    let res = null;
+    for (let i = 0; i < 200 && alive() && !res; i++) {     // about 5 minutes: BidPilot may finish the project it's on first
+      if (i === 12) say("Still checking: BidPilot finishes the project it's on first.");
+      await sleep(1500);
+      const r = await api(`/api/connector/request/${req.code}`).catch(() => null);
+      res = r && r.login;
+    }
+    if (!alive()) return;
+    if (res === "ok") { close(); toast("Workana login saved. BidPilot now uses your browser's login."); route(); return; }
+    busy(false);
+    if (res === "check") say("Workana showed a security check in BidPilot's browser. Pass it there (Today says how); the login is already saved.", true);
+    else if (res === "needed") say("Workana didn't accept that login, so nothing changed. Log in to Workana in this browser, then try again.", true);
+    else say("Couldn't check the login. Look at the Log page.", true);
+  });
+  const box = h("div", {},
+    h("h2", {}, "Log in to Workana"),
+    h("p", {class: "muted"}, "BidPilot applies as you, so it needs your Workana login. It's saved encrypted on this computer."),
+    has ? h("p", {class: "help"}, "Already logged in to Workana in this browser? BidPilot Connector hands that login to BidPilot, so you don't log in again.")
+      : h("p", {class: "help"}, "Already logged in to Workana in this browser? Add BidPilot Connector once and BidPilot can use that login. ",
+          h("button", {class: "linklike", type: "button", on: {click: connectorHelp}}, "How to add it")),
+    note,
+    h("div", {class: "row end"}, h("button", {class: "btn quiet", type: "button", on: {click: () => close()}}, "Cancel"), has ? [theirs, mine] : [mine, theirs]));
+  const close = modal(box, {mid: true});
+}
+function siteLogin(site) {
+  const name = SITE[site] || site;
+  if (S && S.bot.in_docker) {
+    modal(h("div", {}, h("h2", {}, `Log in to ${name}`),
+      h("p", {}, "BidPilot is running in Docker, which has no screen for a login window."),
+      h("p", {class: "muted"}, "Run BidPilot on your computer (python -m bot ui), log in there, then copy vault.json and session.enc into the Docker data folder and restart the container.")));
+    return;
+  }
+  api(`/api/sites/${site}/login-start`, {}).then(() => {
+    const close = modal(h("div", {},
+      h("h2", {}, `Log in to ${name}`),
+      h("p", {}, `A browser window opened on this computer. Log in to ${name} there, including any verification it asks for.`),
+      h("p", {class: "muted"}, "Then come back here. BidPilot saves the login encrypted and closes the window."),
+      h("div", {class: "row end"},
+        h("button", {class: "btn primary", type: "button", on: {click: async e => {
+          e.currentTarget.disabled = true; e.currentTarget.textContent = "Checking…";
+          await quietly(api(`/api/sites/${site}/login-done`, {}));
+          for (let i = 0; i < 40; i++) {
+            await sleep(1500);
+            const s = await api("/api/state");
+            if (!s.bot.login_window_open) { S = s; break; }
+          }
+          close();
+          const ok = site === "workana" ? S && S.bot.workana_login === "ok" : S && (S.bot.site_login || {})[site] === "saved";
+          toast(ok ? `${name} login saved.` : `${name} still shows the login page. Try again.`, ok ? "" : "error");
+          if (current === "today") updateToday(); else route();
+        }}}, "I've logged in"))));
+  }).catch(e => toast(e.message, "error"));
+}
+
+// ------------------------------------------------------------------ Today
+async function pageToday(main) {
+  if (!S) S = await api("/api/state");
+  fill(main, 
+    h("div", {id: "statusbar"}), h("div", {id: "banners"}), h("div", {id: "preflight"}),
+    h("div", {class: "board", id: "board"}),
+    h("div", {class: "legend"}, h("span", {}, h("i", {style: "background:var(--tg)"}), "From Telegram"),
+      h("span", {}, h("i", {style: "background:var(--search)"}), "From your searches (any site)"),
+      h("span", {}, h("i", {style: "background:var(--manual)"}), "Pasted link")),
+    h("p", {class: "skipline", id: "skipline"}),
+    h("section", {class: "activity", id: "activity"}));
+  updateToday();
+}
+function sig(el, value, build) {
+  const s = JSON.stringify(value);
+  if (el.dataset.sig === s) return;
+  el.dataset.sig = s;
+  el.replaceChildren(...[build()].flat(Infinity).filter(x => x !== null && x !== undefined && x !== false));
+}
+function feedLine(f) {
+  if (!f.enabled) return "The Telegram job feed is off.";
+  switch (f.state) {
+    case "listening": return `Listening to ${f.title} on Telegram. Checked ${ago(f.last_check)}.`;
+    case "connecting": return "Connecting to the job channel…";
+    case "needs-credentials": return "Job feed: add your Telegram API ID and hash in Job sources.";
+    case "not-logged-in": return "Job feed: connect your Telegram account in Job sources.";
+    case "reconnecting": return "Job feed: reconnecting to Telegram…";
+    case "waiting": return `Job feed: ${f.error}`;
+    case "error": return `Job feed problem: ${f.error}`;
+    default: return "Job feed is starting…";
+  }
+}
+function bidsLine(b) {
+  const on = (b.pacing || []).filter(x => x.enabled);
+  if (!on.length) return "";
+  return on.map(x => {
+    const site = SITE[x.platform] || x.platform;
+    const where = on.length > 1 ? ` on ${site}` : "";
+    const until = new Date(x.renews + "T00:00").toLocaleDateString([], {month: "short", day: "numeric"});
+    const base = `${x.left}${x.total ? ` of ${x.total}` : ""} bids left${where} until ${until}, about ${x.daily} a day`;
+    if (x.state === "empty") return `No bids left${where} until ${until}.`;
+    if (x.state === "reserve") return `${base}. In the reserve now: only matches of ${x.min_score}+.`;
+    if (x.state === "today-used") return `${base}. Today's share is used: only matches of ${x.min_score}+ until tomorrow.`;
+    return base + ".";
+  }).join(" ");
+}
+function dayName(s) {
+  const t = parseTs(s);
+  if (!t || isNaN(t)) return "";
+  const days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(t).setHours(0, 0, 0, 0)) / 864e5);
+  return days === 0 ? "today" : days === 1 ? "yesterday" : t.toLocaleDateString([], {month: "short", day: "numeric"});
+}
+function dueText(d) {
+  if (d === null || d === undefined) return "no deadline";
+  return d < 0 ? `${-d} day${d === -1 ? "" : "s"} overdue` : d === 0 ? "due today" : d === 1 ? "due tomorrow" : `due in ${d} days`;
+}
+function updateToday() {
+  if (!S) return;
+  const b = S.bot, f = S.feed;
+  const wins = (S.wins || []).filter(w => (w.days_left !== null && w.days_left <= 3) || (Date.now() - new Date(w.hired_at)) < 2 * 864e5);
+  sig($("#banners"), wins.map(w => [w.id, w.days_left, (w.checklist || []).filter(c => c.done).length]), () => {
+    if (!wins.length) return [];
+    const fresh = wins.some(w => (Date.now() - new Date(w.hired_at)) < 2 * 864e5);
+    const items = wins.slice(0, 3).map(w => {
+      const done = (w.checklist || []).filter(c => c.done).length, total = (w.checklist || []).length;
+      return `${w.title} (${dueText(w.days_left)}${total ? `, ${done} of ${total} done` : ""})`;
+    });
+    return h("div", {class: "banner won"}, h("b", {}, fresh ? "You were hired" : "Deadlines soon"),
+      h("span", {class: "what"}, items.join("; ") + (wins.length > 3 ? `; and ${wins.length - 3} more` : "") + "."),
+      h("a", {class: "linklike", href: "#/wins"}, "Open Won projects"));
+  });
+  const login = b.workana_login === "needed";
+  const stateWord = b.error ? "Needs setup" : login ? "Login needed" : b.running ? (b.in_active_hours ? "Running" : "Resting") : b.pause_reason ? "Paused" : "Stopped";
+  const lamp = b.error || login || b.pause_reason ? "alert" : b.running ? "on" : "";
+  const what = b.error || (login ? (b.browser_where === "yours"
+      ? "Workana asked to log in, in your browser. Log in to Workana there, then press Start: BidPilot checks the login first."
+      : "Workana asked to log in again. Log in to continue.") :
+    !b.running && b.pause_reason ? `BidPilot paused itself: ${b.pause_reason}. ${b.pause_help || "Check it in your browser, then press Start."}` :
+    b.running ? (b.in_active_hours ? (b.busy || "Waiting for new jobs.") : `Outside your active hours (${b.active_hours[0]}:00 to ${b.active_hours[1]}:00). New jobs wait until then.`) :
+    "Stopped. New jobs wait here until you start.");
+  const bids = [b.connects ? b.connects.line : "", bidsLine(b)].filter(Boolean).join(" ");
+  const planLine = b.plan && b.plan.summary ? `Plan: ${b.plan.summary}` : "";
+  sig($("#statusbar"), [stateWord, lamp, what, b.mode, b.running, feedLine(f), bids, planLine, Math.floor(Date.now() / 30000)], () =>
+    h("section", {class: "status", "aria-label": "Bot status"},
+      h("span", {class: `lamp ${lamp}`}),
+      h("div", {class: "state"}, h("strong", {}, stateWord),
+        h("button", {class: "chip modechip", type: "button", title: "Change mode in Settings", on: {click: () => { location.hash = "#/settings"; }}}, `${(MODES[b.mode] || [b.mode])[0]} mode`)),
+      h("div", {class: "lines"}, h("div", {class: "wrap"}, what), h("div", {class: "feed"}, feedLine(f)), bids ? h("div", {class: "feed wrap"}, bids) : null,
+        planLine ? h("div", {class: "feed wrap"}, planLine, " ", h("a", {href: "#/settings", class: "linklike"}, "Details")) : null),
+      h("div", {class: "actions"},
+        b.running
+          ? h("button", {class: "btn", type: "button", on: {click: e => act(e.currentTarget, () => api("/api/bot/stop", {}), "Stopping.").then(poll)}}, "Stop")
+          : h("button", {class: "btn primary", type: "button", on: {click: e => act(e.currentTarget, () => api("/api/bot/start", {}), "Started.").then(poll)}}, "Start"),
+        h("button", {class: "btn", type: "button", on: {click: e => act(e.currentTarget, () => api("/api/bot/check-now", {}), "Checking now.")}}, icon("refresh"), "Check now"),
+        h("button", {class: "btn", type: "button", on: {click: checkLinkDialog}}, icon("link"), "Check a link"))));
+
+  const checks = [
+    {ok: S.keys.anthropic_api_key, what: "Claude API key", fix: "Add key", go: () => { location.hash = "#/security"; }},
+    b.browser_where === "yours"
+      ? {ok: b.browser_paired && !login, what: b.browser_paired ? "Workana login in your browser" : "Connect your browser",
+         fix: b.browser_paired ? "How" : connectorVersion() && !connectorCanWork() ? "Update the connector" : "Connect",
+         go: b.browser_paired ? () => toast("Log in to Workana in the browser BidPilot uses, then press Start.") : connectNow}
+      : {ok: b.workana_session_saved && !login, what: "Workana login", fix: "Log in", go: workanaLogin},
+    {ok: !f.enabled || ["listening", "connecting", "reconnecting", "waiting"].includes(f.state), what: "Telegram job feed", fix: "Connect", go: () => { location.hash = "#/sources"; }},
+    {ok: S.profile_ready, what: "Your profile for Claude", fix: "Fill in", go: () => { location.hash = "#/profile"; }},
+  ];
+  const todo = checks.filter(c => !c.ok);
+  sig($("#preflight"), checks.map(c => !!c.ok), () => todo.length ? h("section", {class: "preflight"},
+    h("h2", {}, "Before BidPilot can apply"),
+    h("div", {class: "checks"}, checks.map(c => h("div", {class: `check ${c.ok ? "ok" : "todo"}`},
+      h("span", {class: "tick"}, icon(c.ok ? "check" : "alert")), h("span", {class: "what"}, c.what),
+      c.ok ? null : h("button", {class: "linklike", type: "button", on: {click: c.go}}, c.fix))))) : []);
+
+  const B = S.board;
+  const R = S.replies_needs || [];
+  const needsHot = B.needs.some(p => p.status === "awaiting") || R.length > 0;
+  sig($("#board"), [B.incoming, B.needs, B.sent, R, b.current, S.today.sent, b.cap, f.state, Math.floor(Date.now() / 60000)], () => {
+    const arriving = new Set();
+    for (const p of B.incoming) { if (!seenIncoming.has(p.id)) { if (!firstBoard) arriving.add(p.id); seenIncoming.add(p.id); } }
+    firstBoard = false;
+    const incomingEmpty = f.enabled && f.state === "listening" ? `No new jobs right now. Posts in ${f.title} land here within about half a minute.` :
+      "Connect the Telegram job feed in Job sources, or check a link, to get jobs here.";
+    const pct = b.cap ? Math.min(100, Math.round(100 * S.today.sent / b.cap)) : 0;
+    return [
+      h("section", {class: "bay incoming"},
+        h("header", {}, h("h2", {}, "Incoming"), h("span", {class: "n"}, B.incoming.length)),
+        h("div", {class: "rack"}, B.incoming.length ? B.incoming.map(p => { const s = strip(p, {source: false}); if (arriving.has(p.id)) s.classList.add("arrive"); return s; }) : h("p", {class: "empty"}, incomingEmpty))),
+      h("section", {class: "bay needs"},
+        h("header", {}, h("h2", {}, "Needs you"), h("span", {class: `n${needsHot ? " hot" : ""}`}, B.needs.length + R.length),
+          B.needs.length ? h("a", {class: "meta", href: "#/review"}, "Open Review") : R.length ? h("a", {class: "meta", href: "#/messages"}, "Open Messages") : null),
