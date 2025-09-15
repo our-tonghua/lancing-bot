@@ -1198,3 +1198,403 @@ function updateToday() {
       h("section", {class: "bay needs"},
         h("header", {}, h("h2", {}, "Needs you"), h("span", {class: `n${needsHot ? " hot" : ""}`}, B.needs.length + R.length),
           B.needs.length ? h("a", {class: "meta", href: "#/review"}, "Open Review") : R.length ? h("a", {class: "meta", href: "#/messages"}, "Open Messages") : null),
+        h("div", {class: "rack"}, B.needs.length || R.length ? [...R.map(replyStrip), ...B.needs.map(p => strip(p, {source: false, onClick: x => { location.hash = `#/review?id=${x.id}`; }}))] : h("p", {class: "empty"}, "Nothing needs you."))),
+      h("section", {class: "bay sent"},
+        h("header", {}, h("h2", {}, "Sent today"), h("span", {class: "n"}, S.today.sent), h("span", {class: "meta"}, `of ${b.cap} a day`),
+          h("span", {class: "meter", role: "img", "aria-label": `${S.today.sent} of ${b.cap} sent today`}, h("i", {style: `width:${pct}%`}))),
+        h("div", {class: "rack"}, B.sent.length ? B.sent.map(p => strip(p, {source: false})) : h("p", {class: "empty"}, "No proposals sent today yet."))),
+    ];
+  });
+  sig($("#skipline"), [B.skipped_today], () => B.skipped_today ? [`${B.skipped_today} skipped today because they didn't match your profile or rules. `,
+    h("a", {href: "#/projects?status=skipped"}, "See why")] : []);
+  sig($("#activity"), S.events.slice(0, 14).map(e => e.id), () => [
+    h("header", {}, h("h2", {}, "Activity"), h("a", {class: "meta small muted", href: "#/log", style: "margin-left:auto"}, "Technical log")),
+    S.events.length ? S.events.slice(0, 14).map(e => {
+      const kids = [h("time", {}, clock(e.ts)), h("span", {class: "dot"}), h("span", {}, e.text)];
+      return e.pid ? h("button", {type: "button", class: `ev ${e.level}`, on: {click: () => openProject(e.pid)}}, kids) : h("div", {class: `ev ${e.level}`}, kids);
+    }) : h("p", {class: "empty"}, "Nothing yet today."),
+  ]);
+}
+
+// ------------------------------------------------------------------ Messages (replies to clients)
+const LANGS = {en: "English", pt: "Portuguese", es: "Spanish", fr: "French", de: "German", it: "Italian", ro: "Romanian",
+  ru: "Russian", uk: "Ukrainian", pl: "Polish", nl: "Dutch", tr: "Turkish", zh: "Chinese", ja: "Japanese", ar: "Arabic", hi: "Hindi"};
+const lname = c => LANGS[c] || (c || "").toUpperCase();
+const orList = (codes, w = "or") => { const n = codes.map(lname); return n.length < 2 ? (n[0] || "") : `${n.slice(0, -1).join(", ")} ${w} ${n[n.length - 1]}`; };
+function langSummary(L) {
+  const mine = (L && L.my_languages) || ["en"], main = (L && L.main_language) || mine[0];
+  const base = L.reply_language === "fixed" ? `Every reply is in ${lname(main)}.` :
+    `${mine.map(c => `${lname(c)} gets ${lname(c)}`).join(", ")}${mine.length ? "; " : ""}any other language gets ${lname(main)}.`;
+  const req = L.client_requests === "any" ? "If a client asks for a language, BidPilot switches to it." :
+    `If a client asks for ${orList(mine)}, BidPilot switches to it for that conversation; for any other language it stays in ${lname(main)} and tells the client which languages you use.`;
+  return `${base} ${req}`;
+}
+const RSTATUS = {"needs-you": ["Needs you", "wait"], awaiting: ["Waiting for approval", "wait"], scheduled: ["Scheduled", ""],
+  sent: ["Sent", "sent"], failed: ["Not sent", "problem"], skipped: ["Skipped", ""], cancelled: ["Cancelled", "draft"],
+  preview: ["Preview, not sent", "draft"]};
+const rchip = st => { const [l, c] = RSTATUS[st] || [st, ""]; return h("span", {class: `chip ${c}`}, l); };
+const langPill = r => h("span", {class: "lang", title: `Client wrote in ${LANGS[r.client_language] || r.client_language || "?"}; reply in ${LANGS[r.reply_language] || r.reply_language}`},
+  `${(r.client_language || "?").toUpperCase()} → ${(r.reply_language || "?").toUpperCase()}`);
+function convLanguage(r, reload) {
+  const mine = ((S && S.reply_langs && S.reply_langs.my_languages) || []).slice();
+  if (r.conv_language && !mine.includes(r.conv_language)) mine.push(r.conv_language);
+  const sel = h("select", {"aria-label": "Reply language for this conversation"},
+    h("option", {value: ""}, "Automatic (your settings)"), mine.map(c => h("option", {value: c}, lname(c))));
+  sel.value = r.conv_language || "";
+  sel.addEventListener("change", async () => {
+    try {
+      await api("/api/conversations/language", {url: r.conv_url, language: sel.value});
+      toast(sel.value ? `Replies in this conversation will be in ${lname(sel.value)}.` : "This conversation follows your language settings again.");
+      reload();
+    } catch (e) { toast(e.message, "error"); }
+  });
+  return h("div", {class: "row small", style: "margin:0 0 12px"}, h("span", {class: "muted"}, "Reply language for this conversation"), sel,
+    r.conv_language ? h("span", {class: "muted"}, "(set because the client asked, or by you)") : null);
+}
+const KIND = {reply: ["Reply to", "reply"], kickoff: ["First message to", "hired"], followup: ["Follow-up to", "follow-up"]};
+function replyStrip(r) {
+  const [verb, cap] = KIND[r.kind] || KIND.reply;
+  return h("button", {type: "button", class: "strip src-message", on: {click: () => { location.hash = `#/messages?id=${r.id}`; }}},
+    h("span", {class: "edge"}),
+    h("span", {class: "score"}, h("b", {class: "re"}, (r.reply_language || "").toUpperCase() || "Re"), h("small", {}, cap)),
+    h("span", {class: "body"}, h("span", {class: "title"}, `${verb} ${r.client || "a client"}`),
+      r.project ? h("span", {class: "cells"}, h("span", {}, r.project)) : null,
+      h("span", {class: "snip"}, r.client_message ? `“${r.client_message.slice(0, 90)}”` : (r.reply || "").slice(0, 90)),
+      h("span", {class: "stline"}, rchip(r.status))),
+    h("span", {class: "side"}, h("span", {}, ago(r.updated_at))));
+}
+async function pageMessages(main) {
+  if (!S) S = await api("/api/state");
+  let tab = params().get("id") ? "" : "needs";
+  const focusId = Number(params().get("id")) || null;
+  const TABS = [["needs", "Needs you"], ["scheduled", "Scheduled"], ["sent", "Sent"], ["", "All"]];
+  const tabs = h("div", {class: "tabs", role: "tablist"});
+  const list = h("div", {class: "msgs"});
+  const modeName = {off: "Off", approve: "Approve first", auto: "Automatic"}[S.reply_mode] || S.reply_mode;
+  const load = async () => {
+    tabs.replaceChildren(...TABS.map(([v, l]) => h("button", {type: "button", role: "tab", "aria-selected": String(v === tab), on: {click: () => { tab = v; load(); }}}, l)));
+    const {replies} = await api(`/api/replies?status=${encodeURIComponent(tab)}`);
+    fill(list, replies.length ? replies.map(replyCard) : h("div", {class: "panel"}, h("p", {class: "empty"},
+      tab === "needs" ? "No replies need you. New client messages are answered according to your reply mode." :
+      tab === "scheduled" ? "No replies scheduled." : tab === "sent" ? "No replies sent yet." : "No client messages handled yet.")));
+    if (focusId) { const el = list.querySelector(`[data-rid="${focusId}"]`); if (el) el.scrollIntoView({block: "center"}); }
+  };
+  const replyCard = r => {
+    const editable = ["needs-you", "awaiting", "failed", "preview"].includes(r.status);
+    const ta = editable ? h("textarea", {value: r.reply, "aria-label": "Reply", style: "min-height:110px"}) : null;
+    const send = async (btn, text) => {
+      await act(btn, () => api(`/api/replies/${r.id}/send`, {text}), "Sending the reply: BidPilot checks the conversation, then types it into Workana's chat.");
+      setTimeout(load, 1500);
+    };
+    return h("article", {class: `msg st-${r.status}`, "data-rid": r.id},
+      h("header", {}, h("b", {}, r.client || "Client"), r.project ? h("span", {class: "proj"}, r.project) : null, langPill(r),
+        h("span", {class: "spacer"}), rchip(r.status), h("span", {class: "muted small"}, ago(r.updated_at))),
+      r.client_message ? h("p", {class: "quote"}, r.client_message) : h("p", {class: "quote"},
+        r.kind === "kickoff" ? "You were hired for this project. Your first message:" : r.kind === "followup" ? "The client hasn't answered for a few days. A friendly follow-up:" : ""),
+      r.note ? h("div", {class: `callout ${r.status === "needs-you" ? "warn" : r.status === "failed" ? "bad" : ""}`}, r.note) : null,
+      convLanguage(r, load),
+      h("span", {class: "label"}, r.status === "sent" ? "Your message" : `${r.kind === "followup" ? "Follow-up" : r.kind === "kickoff" ? "First message" : "Reply"} in ${LANGS[r.reply_language] || r.reply_language}`),
+      editable ? ta : h("p", {class: "reply-text"}, r.reply),
+      r.status === "scheduled" ? h("p", {class: "help", style: "margin-top:6px"}, `Sends in about ${Math.max(1, Math.round((r.seconds_left || 0) / 60))} min, after BidPilot checks the client hasn't written again.`) : null,
+      r.has_preview ? h("div", {class: "shots"}, h("button", {type: "button", "aria-label": "Screenshot of the reply typed into Workana",
+        on: {click: () => lightbox(`/api/replies/${r.id}/screenshot`)}}, h("img", {src: `/api/replies/${r.id}/screenshot`, alt: ""}))) : null,
+      h("div", {class: "send-row"},
+        editable ? h("button", {class: "btn primary", type: "button", on: {click: e => send(e.currentTarget, ta.value)}}, "Send reply") : null,
+        r.status === "scheduled" ? h("button", {class: "btn primary", type: "button", on: {click: e => send(e.currentTarget, r.reply)}}, "Send now") : null,
+        ["needs-you", "awaiting", "failed", "preview", "scheduled"].includes(r.status) ?
+          h("button", {class: "btn", type: "button", on: {click: e => act(e.currentTarget, () => api(`/api/replies/${r.id}/skip`, {}), r.status === "scheduled" ? "Cancelled." : "Skipped.").then(load)}}, r.status === "scheduled" ? "Cancel" : "Skip") : null,
+        h("a", {class: "btn", href: r.conv_url, target: "_blank", rel: "noopener noreferrer"}, icon("external"), "Open conversation")));
+  };
+  fill(main,
+    h("div", {class: "page-head"}, h("div", {},
+      h("h1", {class: "page-title"}, "Messages"),
+      h("p", {class: "page-sub"}, `BidPilot answers your clients on Workana. ${langSummary(S.reply_langs || {})} Anything that needs your decision waits here.`))),
+    h("div", {class: "row"},
+      h("button", {class: "chip modechip", type: "button", title: "Change in Settings", on: {click: () => { location.hash = "#/settings"; }}}, `Replies: ${modeName}`),
+      h("span", {class: "spacer"}),
+      h("button", {class: "btn", type: "button", on: {click: e => act(e.currentTarget, () => api("/api/messages/check-now", {}), "Checking messages now.")}}, icon("refresh"), "Check messages now"),
+      h("button", {class: "btn", type: "button", title: "Drafts replies for your latest conversations and shows them typed into Workana, without sending",
+        on: {click: e => act(e.currentTarget, () => api("/api/messages/preview", {}), "Previewing replies for your latest conversations. Nothing is sent.").then(() => setTimeout(() => { tab = ""; load(); }, 8000))}}, "Preview replies")),
+    h("div", {class: "row", style: "margin-top:14px"}, tabs),
+    list,
+    h("p", {class: "guard"}, "Replies never include contact details or links outside Workana, never change your price or deadline, and never accept a contract, payment or a call time. Messages like that wait for you."));
+  await load();
+}
+
+// ------------------------------------------------------------------ Review
+async function pageReview(main) {
+  const {items} = await api("/api/review");
+  const head = h("div", {class: "page-head"}, h("div", {},
+    h("h1", {class: "page-title"}, "Review"),
+    h("p", {class: "page-sub"}, "Drafts waiting for your decision. Edit anything, then send. Dry-run drafts can be sent from here too.")));
+  if (!items.length) {
+    fill(main, head, h("div", {class: "panel"}, h("p", {class: "empty"}, "No drafts to review. In approve mode, new matches wait here for you.")));
+    return;
+  }
+  let sel = Number(params().get("id")) || items[0].id;
+  if (!items.some(i => i.id === sel)) sel = items[0].id;
+  const list = h("div", {class: "list", role: "list"});
+  const ed = h("div", {});
+  const pick = id => {
+    sel = id;
+    history.replaceState(null, "", `#/review?id=${id}`); lastHash = location.hash;
+    list.replaceChildren(...items.map(i => strip({...i, budget: (i.evaluation || {}).budget_text || "", bids: (i.evaluation || {}).existing_bids},
+      {side: false, selected: i.id === sel, onClick: x => pick(x.id)})));
+    ed.replaceChildren(editor(items.find(i => i.id === sel), () => route()));
+  };
+  fill(main, head, h("div", {class: "review"}, list, ed));
+  pick(sel);
+}
+function editor(item, after) {
+  const ev = item.evaluation || {};
+  const d = item.draft;
+  const inputs = [];
+  const editable = d.fields.filter(f => f.editable);
+  const fixed = d.fields.filter(f => !f.editable);
+  const fieldEls = editable.map(f => {
+    const id = `f${f.idx}`;
+    const big = f.is_message || String(f.value).length > 80;
+    const el = big ? h("textarea", {id, value: f.value}) : h("input", {type: "text", id, value: f.value});
+    inputs.push([f.idx, el]);
+    if (f.is_message) {
+      const wc = h("div", {class: "wordcount"}, `${words(f.value)} words`);
+      el.addEventListener("input", () => { wc.textContent = `${words(el.value)} words`; });
+      return h("div", {class: "field proposal"}, h("label", {for: id}, "Proposal"), el, wc);
+    }
+    return h("div", {class: "field"}, h("label", {for: id}, f.label), el);
+  });
+  const sendBtn = h("button", {class: "btn primary", type: "button"}, "Send proposal");
+  const doSend = async () => {
+    sendBtn.disabled = true; sendBtn.textContent = "Sending…";
+    try {
+      await api(`/api/projects/${item.id}/send`, {values: inputs.map(([idx, el]) => ({idx, value: el.value}))});
+      toast("Sending. BidPilot keeps a short pause between proposals, so this can take a few minutes.");
+      watchSend(item.id, item.title);
+      setTimeout(after, 800);
+    } catch (e) { toast(e.message, "error"); sendBtn.disabled = false; sendBtn.textContent = "Send proposal"; }
+  };
+  sendBtn.addEventListener("click", doSend);
+  const root = h("div", {class: "editor"},
+    h("div", {class: "row"}, chip(item.status), item.platform !== "workana" ? h("span", {class: "sitetag"}, item.site) : null,
+      h("span", {class: "muted small"}, `Drafted ${ago(item.updated_at)}`), h("span", {class: "spacer"}),
+      h("a", {class: "btn small", href: item.url, target: "_blank", rel: "noopener noreferrer"}, icon("external"), `Open on ${item.site || "Workana"}`)),
+    h("h2", {}, item.title || item.slug),
+    facts(item),
+    d.asked || (d.flags || []).length ? h("div", {class: `callout ${isScam(item) ? "bad" : "warn"}`},
+      h("b", {}, d.asked ? "You asked for this proposal. " : "Held for you. "),
+      (d.flags || []).length ? `It doesn't pass: ${d.flags.join("; ")}. ` : "",
+      "BidPilot never sends it by itself: send it if you want to.") : null,
+    d.needs_review ? h("div", {class: "callout warn"}, h("b", {}, "Held for you. "), `The check before sending found: ${d.needs_review}`) : null,
+    d.quality && d.quality.score !== undefined && d.quality.score !== null ? h("p", {class: "help"}, qualityLine(d)) : null,
+    ev.reasons ? h("p", {class: "why"}, h("b", {}, "Why it fits: "), ev.reasons) : null,
+    item.note && item.status !== "awaiting" && !(d.asked || (d.flags || []).length) ? h("div", {class: `callout ${item.status === "send-failed" ? "bad" : ""}`}, item.note) : null,
+    item.feed_text ? h("details", {class: "post"}, h("summary", {}, "Telegram post"), h("pre", {}, item.feed_text)) : null,
+    fieldEls,
+    fixed.length ? h("dl", {class: "ro"}, fixed.map(f => [h("dt", {}, f.label), h("dd", {}, f.kind === "checkbox" ? (f.value === "true" ? "Yes" : "No") : f.display)])) : null,
+    d.notes ? h("p", {class: "help"}, `Notes from Claude: ${d.notes}`) : null,
+    item.screenshots && item.screenshots.filled ? h("div", {class: "shots"}, h("button", {type: "button", "aria-label": "Screenshot of the filled form",
+      on: {click: () => lightbox(`/api/projects/${item.id}/screenshot/filled`)}}, h("img", {src: `/api/projects/${item.id}/screenshot/filled`, alt: ""}))) : null,
+    h("div", {class: "send-row"}, sendBtn,
+      h("button", {class: "btn", type: "button", on: {click: e => act(e.currentTarget, () => api(`/api/projects/${item.id}/skip`, {}), "Skipped.").then(after)}}, "Skip"),
+      h("span", {class: "help"}, "Ctrl+Enter sends")));
+  root.addEventListener("keydown", e => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !sendBtn.disabled) { e.preventDefault(); doSend(); } });
+  return root;
+}
+async function watchSend(id, title) {
+  const end = Date.now() + 15 * 60 * 1000;
+  while (Date.now() < end) {
+    await sleep(3000);
+    let p;
+    try { p = await api(`/api/projects/${id}`); } catch (e) { return; }
+    if (p.status === "submitted") return toast(`Proposal sent: ${title}`);
+    if (["send-failed", "cap-reached"].includes(p.status)) return toast(`Not sent: ${p.note || p.status}`, "error");
+  }
+}
+
+// ------------------------------------------------------------------ Projects
+async function pageProjects(main) {
+  let status = params().get("status") || "";
+  let q = "";
+  const TABS = [["", "All"], ["submitted", "Sent"], ["progress", "In progress"], ["skipped", "Skipped"], ["problems", "Problems"], ["scams", "Possible scams"]];
+  const tabs = h("div", {class: "tabs", role: "tablist"});
+  const search = h("input", {type: "search", placeholder: "Search titles and notes", "aria-label": "Search projects", style: "max-width:320px"});
+  if (params().get("status") === "submitted") status = "submitted";
+  const list = h("div", {class: "plist"});
+  // Queued projects only move while BidPilot runs: say so when it doesn't, so "queued" never looks stuck
+  S = await api("/api/state").catch(() => S || {});
+  const b = (S && S.bot) || {}, queued = (b.queued || 0) > 0;
+  const waitNote = !b.running && queued ? h("div", {class: "callout warn"},
+    b.error ? `Queued projects wait until BidPilot is set up: ${b.error}` :
+    b.pause_reason ? `Queued projects wait while BidPilot is paused: ${b.pause_reason}. ${b.pause_help || "Press Start on Today."}` :
+    "Queued projects wait until you press Start on Today. BidPilot opens them one at a time once it runs.") : null;
+  const load = async () => {
+    tabs.replaceChildren(...TABS.map(([v, l]) => h("button", {type: "button", role: "tab", "aria-selected": String(v === status), on: {click: () => { status = v; load(); }}}, l)));
+    const r = await api(`/api/projects?status=${encodeURIComponent(status)}&q=${encodeURIComponent(q)}&limit=150`);
+    list.replaceChildren(...(r.projects.length ? r.projects.map(p => {
+      const s = strip(p);
+      const side = s.querySelector(".side");
+      side.replaceChildren(h("span", {}, ago(p.sent_at || p.updated_at)), outcomeChip(p));
+      const inline = s.querySelector(".stline");
+      if (inline) inline.remove();
+      if (p.note && (["skipped", "skipped-by-you"].includes(p.status) || isScam(p))) s.querySelector(".cells").append(h("span", {}, p.note));
+      return s;
+    }) : [h("p", {class: "empty"}, status === "scams" ? "No possible scams caught so far." : q || status ? "Nothing matches." : "No projects yet. Jobs from your sources appear here.")]));
+  };
+  let t;
+  search.addEventListener("input", () => { clearTimeout(t); t = setTimeout(() => { q = search.value.trim(); load(); }, 250); });
+  fill(main, 
+    h("div", {class: "page-head"}, h("div", {}, h("h1", {class: "page-title"}, "Projects"),
+      h("p", {class: "page-sub"}, "Every project BidPilot checked, with its score and what happened. Click one to see Claude's reasoning and the proposal."))),
+    waitNote, h("div", {class: "row"}, tabs, h("span", {class: "spacer"}), search), list);
+  await load();
+}
+
+// ------------------------------------------------------------------ settings helpers
+const getPath = (o, path) => path.split(".").reduce((x, k) => (x == null ? x : x[k]), o);
+function setPath(o, path, v) { const ks = path.split("."); const last = ks.pop(); ks.reduce((x, k) => (x[k] = x[k] || {}), o)[last] = v; }
+function makeForm(data, onDirty) {
+  const touch = () => { dirty = true; onDirty(); };
+  const F = {
+    text(path, label, help, attrs = {}) {
+      const id = "s-" + path.replace(/\./g, "-");
+      const el = h("input", {type: attrs.type || "text", id, value: getPath(data, path) ?? "", ...attrs});
+      el.addEventListener("input", () => { setPath(data, path, attrs.type === "number" ? (el.value === "" ? "" : Number(el.value)) : el.value); touch(); });
+      return h("div", {class: "field"}, h("label", {for: id}, label), el, help ? h("span", {class: "help"}, help) : null);
+    },
+    num(path, label, help, attrs = {}) { return F.text(path, label, help, {type: "number", ...attrs}); },
+    area(path, label, help, {lines = false, json = false} = {}) {
+      const id = "s-" + path.replace(/\./g, "-");
+      const v = getPath(data, path);
+      const el = h("textarea", {id, value: json ? JSON.stringify(v || {}, null, 1) : lines ? (v || []).join("\n") : (v || ""), style: "min-height:90px"});
+      el.addEventListener("input", () => {
+        if (json) { try { setPath(data, path, JSON.parse(el.value || "{}")); el.setCustomValidity(""); } catch (e) { el.setCustomValidity("Not valid JSON"); } }
+        else setPath(data, path, lines ? el.value.split("\n").map(s => s.trim()).filter(Boolean) : el.value);
+        touch();
+      });
+      return h("div", {class: "field"}, h("label", {for: id}, label), el, help ? h("span", {class: "help"}, help) : null);
+    },
+    toggle(path, label, help, {invert = false} = {}) {
+      const val = () => (invert ? !getPath(data, path) : !!getPath(data, path));
+      const sw = h("button", {type: "button", class: "switch", role: "switch", "aria-checked": String(val()), "aria-label": label});
+      sw.addEventListener("click", () => { setPath(data, path, invert ? val() : !val()); sw.setAttribute("aria-checked", String(val())); touch(); });
+      return h("div", {class: "toggle-row"}, sw, h("div", {}, h("span", {class: "label"}, label), help ? h("span", {class: "help"}, help) : null));
+    },
+    select(path, label, options, help) {
+      const id = "s-" + path.replace(/\./g, "-");
+      const el = h("select", {id}, options.map(([v, l]) => h("option", {value: v}, l)));
+      el.value = String(getPath(data, path) ?? "");
+      el.addEventListener("change", () => { setPath(data, path, el.value); touch(); });
+      return h("div", {class: "field"}, h("label", {for: id}, label), el, help ? h("span", {class: "help"}, help) : null);
+    },
+    chips(path, label, help, {lower = false, placeholder = "Type and press Enter"} = {}) {
+      const id = "s-" + path.replace(/\./g, "-");
+      const box = h("div", {class: "chips-input"});
+      const input = h("input", {type: "text", id, placeholder});
+      const draw = () => {
+        const vals = getPath(data, path) || [];
+        box.replaceChildren(...vals.map((v, i) => h("span", {class: "tag"}, v, h("button", {type: "button", "aria-label": `Remove ${v}`, on: {click: () => {
+          vals.splice(i, 1); setPath(data, path, vals); touch(); draw(); input.focus();
+        }}}, "×"))), input);
+      };
+      input.addEventListener("keydown", e => {
+        if ((e.key === "Enter" || e.key === ",") && input.value.trim()) {
+          e.preventDefault();
+          const vals = getPath(data, path) || [];
+          let v = input.value.trim().replace(/,$/, "");
+          if (lower) v = v.toLowerCase();
+          if (!vals.includes(v)) vals.push(v);
+          setPath(data, path, vals); input.value = ""; touch(); draw(); input.focus();
+        } else if (e.key === "Backspace" && !input.value) {
+          const vals = getPath(data, path) || [];
+          if (vals.length) { vals.pop(); setPath(data, path, vals); touch(); draw(); input.focus(); }
+        }
+      });
+      draw();
+      return h("div", {class: "field"}, h("label", {for: id}, label), box, help ? h("span", {class: "help"}, help) : null);
+    },
+    pct(path, label, help, min = 20, max = 100) {
+      const id = "s-" + path.replace(/\./g, "-");
+      const cur = Math.round(100 * (Number(getPath(data, path)) || 0));
+      const out = h("b", {style: "font:800 1.5rem/1 var(--display);margin-left:8px"}, `${cur}%`);
+      const el = h("input", {type: "range", id, min, max, value: cur});
+      el.addEventListener("input", () => { setPath(data, path, Number(el.value) / 100); out.textContent = `${el.value}%`; touch(); });
+      return h("div", {class: "field"}, h("label", {for: id}, label, out), el, help ? h("span", {class: "help"}, help) : null);
+    },
+    seg(path, label, options, help, {list = false} = {}) {
+      const box = h("div", {class: "tabs", role: "radiogroup", "aria-label": label});
+      const val = () => (list ? (getPath(data, path) || []).slice().sort().join(",") : String(getPath(data, path)));
+      const draw = () => box.replaceChildren(...options.map(([v, l]) => h("button", {type: "button", role: "radio", "aria-checked": String(val() === v),
+        on: {click: () => { setPath(data, path, list ? v.split(",") : v); touch(); draw(); }}}, l)));
+      draw();
+      return h("div", {class: "field"}, h("span", {class: "label"}, label), box, help ? h("span", {class: "help"}, help) : null);
+    },
+    touch() { touch(); },
+    range(path, label, help, min, max, unit = "") {
+      const id = "s-" + path.replace(/\./g, "-");
+      const out = h("b", {style: "font:800 1.5rem/1 var(--display);margin-left:8px"}, `${getPath(data, path)}${unit}`);
+      const el = h("input", {type: "range", id, min, max, value: getPath(data, path)});
+      el.addEventListener("input", () => { setPath(data, path, Number(el.value)); out.textContent = `${el.value}${unit}`; touch(); });
+      return h("div", {class: "field"}, h("label", {for: id}, label, out), el, help ? h("span", {class: "help"}, help) : null);
+    },
+  };
+  return F;
+}
+function saveBar(onSave, onDiscard) {
+  const bar = h("div", {class: "savebar", hidden: true}, h("span", {}, "You have unsaved changes."), h("span", {class: "spacer"}),
+    h("button", {class: "btn quiet", type: "button", on: {click: onDiscard}}, "Discard"),
+    // (a refused save already shows why, in a toast)
+    h("button", {class: "btn primary", type: "button", on: {click: e => Promise.resolve(onSave(e.currentTarget)).catch(() => {})}}, "Save changes"));
+  return bar;
+}
+
+// ------------------------------------------------------------------ Job sources
+async function pageSources(main) {
+  const [{settings}, sec] = await Promise.all([api("/api/settings"), api("/api/security")]);
+  if (!S) S = await api("/api/state");
+  const data = JSON.parse(JSON.stringify(settings));
+  const bar = saveBar(async btn => {
+    await act(btn, () => api("/api/settings", {settings: data}), "Saved.");
+    dirty = false; bar.hidden = true; await poll();
+  }, () => { dirty = false; route(); });
+  const F = makeForm(data, () => { bar.hidden = false; });
+  const f = S.feed;
+  const feedState = h("div", {class: `callout ${f.state === "listening" ? "good" : ["error", "not-logged-in", "needs-credentials"].includes(f.state) ? "warn" : ""}`}, feedLine(f),
+    f.state === "listening" ? ` ${f.messages_seen} posts read and ${f.jobs_found} Workana jobs found since BidPilot started.` : "");
+  const testOut = h("div", {class: "testlist"});
+  const testBtn = h("button", {class: "btn", type: "button", on: {click: async e => {
+    fill(testOut, h("p", {class: "muted"}, "Reading the last posts…"));
+    try {
+      const r = await act(e.currentTarget, () => api("/api/feed/test", {source: getPath(data, "job_feed.source")}));
+      fill(testOut, h("p", {class: "callout good"}, `Connected to the ${r.kind} “${r.title}”. Its last ${r.messages.length} posts:`),
+        ...r.messages.map(m => h("div", {},
+          h("div", {class: "small muted"}, ago(m.date)),
+          h("div", {}, m.text || "(no text)"),
+          h("div", {class: "jobs"}, m.jobs.length ? ["Workana jobs found: ", m.jobs.join(", ")] :
+            m.other_links.length ? h("span", {class: "muted"}, `No Workana link. Other links: ${m.other_links.join(", ")}`) : h("span", {class: "muted"}, "No links in this post.")))),
+        r.messages.some(m => m.jobs.length) ? null : h("p", {class: "callout warn"}, "None of these posts has a Workana project link. If the posts use a short link that leads to Workana, add its domain under “Follow links from”."));
+    } catch (x) { fill(testOut, h("p", {class: "callout bad"}, x.message)); }
+  }}}, "Test the channel");
+
+  // Telegram account connection
+  const tgBox = h("div", {});
+  const drawTg = () => {
+    if (sec.telegram_logged_in) {
+      tgBox.replaceChildren(h("div", {class: "row"}, h("span", {class: "chip sent"}, "Connected"),
+        h("span", {}, f.account ? `Reading Telegram as ${f.account}.` : "Your Telegram account is connected."),
+        h("span", {class: "spacer"}),
+        h("button", {class: "btn small danger", type: "button", on: {click: e => act(e.currentTarget, () => api("/api/telegram/logout", {}), "Telegram disconnected.").then(() => route())}}, "Disconnect")),
+        h("p", {class: "help", style: "margin-top:8px"}, "BidPilot shows up in Telegram under Settings, Devices as “BidPilot”. You can end it there too."));
+      return;
+    }
+    const step = h("div", {});
+    const creds = () => {
+      const id = h("input", {type: "text", id: "tgid", inputmode: "numeric"});
+      const hash = h("input", {type: "password", id: "tghash", autocomplete: "off"});
+      step.replaceChildren(
+        h("ol", {class: "help", style: "padding-left:18px;margin:0 0 14px"},
+          h("li", {}, "Open ", h("a", {href: "https://my.telegram.org", target: "_blank", rel: "noopener noreferrer"}, "my.telegram.org"), " and log in with your phone number."),
+          h("li", {}, "Choose API development tools and create an app. Any name works."),
+          h("li", {}, "Copy the App api_id and App api_hash here.")),
+        h("div", {class: "cols"}, h("div", {class: "field"}, h("label", {for: "tgid"}, "API ID"), id), h("div", {class: "field"}, h("label", {for: "tghash"}, "API hash"), hash)),
+        h("button", {class: "btn primary", type: "button", on: {click: e => act(e.currentTarget, () => api("/api/telegram/creds", {api_id: id.value, api_hash: hash.value}), "Saved.").then(() => { sec.telegram_creds = true; phone(); })}}, "Save and continue"));
+    };
