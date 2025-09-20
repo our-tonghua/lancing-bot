@@ -1598,3 +1598,403 @@ async function pageSources(main) {
         h("div", {class: "cols"}, h("div", {class: "field"}, h("label", {for: "tgid"}, "API ID"), id), h("div", {class: "field"}, h("label", {for: "tghash"}, "API hash"), hash)),
         h("button", {class: "btn primary", type: "button", on: {click: e => act(e.currentTarget, () => api("/api/telegram/creds", {api_id: id.value, api_hash: hash.value}), "Saved.").then(() => { sec.telegram_creds = true; phone(); })}}, "Save and continue"));
     };
+    const phone = () => {
+      const ph = h("input", {type: "tel", id: "tgphone", placeholder: "+373…", autocomplete: "tel"});
+      step.replaceChildren(h("div", {class: "field"}, h("label", {for: "tgphone"}, "Your Telegram phone number"), ph,
+        h("span", {class: "help"}, "International format. Telegram sends a login code to your Telegram app.")),
+        h("div", {class: "row"}, h("button", {class: "btn primary", type: "button", on: {click: e => act(e.currentTarget, () => api("/api/telegram/login/start", {phone: ph.value})).then(code)}}, "Send code"),
+          h("button", {class: "linklike", type: "button", on: {click: creds}}, "Change API ID and hash")));
+    };
+    const code = () => {
+      const c = h("input", {type: "text", id: "tgcode", class: "code", inputmode: "numeric", autocomplete: "one-time-code"});
+      step.replaceChildren(h("div", {class: "field"}, h("label", {for: "tgcode"}, "Code from Telegram"), c,
+        h("span", {class: "help"}, "Look in your Telegram app, in the chat named Telegram.")),
+        h("button", {class: "btn primary", type: "button", on: {click: e => act(e.currentTarget, () => api("/api/telegram/login/code", {code: c.value})).then(r => (r.next === "password_needed" ? pw() : finish()))}}, "Connect"));
+    };
+    const pw = () => {
+      const p = h("input", {type: "password", id: "tgpw", autocomplete: "off"});
+      step.replaceChildren(h("div", {class: "field"}, h("label", {for: "tgpw"}, "Your Telegram password"), p,
+        h("span", {class: "help"}, "Your account has two-step verification. This is that password, not your BidPilot password.")),
+        h("button", {class: "btn primary", type: "button", on: {click: e => act(e.currentTarget, () => api("/api/telegram/login/password", {password: p.value})).then(finish)}}, "Connect"));
+    };
+    const finish = () => { toast("Telegram connected. The job feed starts now."); setTimeout(() => route(), 1500); };
+    tgBox.replaceChildren(h("p", {class: "help"}, "BidPilot reads the job channel with your own Telegram account, through Telegram's official API. A bot can't read a channel it doesn't own."), step);
+    sec.telegram_creds ? phone() : creds();
+  };
+  drawTg();
+
+  const b = S.bot;
+  fill(main, 
+    h("div", {class: "page-head"}, h("div", {}, h("h1", {class: "page-title"}, "Job sources"),
+      h("p", {class: "page-sub"}, "Where new projects come from: the Telegram channel (fastest), your searches, Freelancer.com and 99Freelas."))),
+    h("section", {class: "panel"},
+      h("h2", {}, "Telegram job feed"),
+      h("p", {class: "lede"}, "BidPilot reads new posts in the channel, finds the Workana project links in them and checks each one."),
+      feedState,
+      F.toggle("job_feed.enabled", "Read the job feed", "When off, nothing is read from Telegram."),
+      h("div", {class: "cols"},
+        F.text("job_feed.source", "Channel link", "An invite link (t.me/+…), a public link (t.me/name), @name or a chat id."),
+        h("div", {class: "field"}, h("span", {class: "label"}, "Check the link"), h("div", {class: "row"}, testBtn),
+          h("span", {class: "help"}, "Shows the channel's last posts and the Workana links BidPilot finds in them."))),
+      testOut,
+      h("details", {style: "margin-top:12px"}, h("summary", {style: "cursor:pointer;font-weight:600"}, "More feed options"),
+        h("div", {class: "cols3", style: "margin-top:14px"},
+          F.num("job_feed.check_seconds", "Check every (seconds)", "15 or more.", {min: 15}),
+          F.num("job_feed.catch_up_hours", "On start, look back (hours)", "Older posts are skipped: others have already bid.", {min: 0, step: "0.5"}),
+          F.chips("job_feed.follow_link_domains", "Follow links from", "Only if posts use a short link that leads to Workana, e.g. bit.ly.", {lower: true})),
+        F.toggle("job_feed.prescreen", "Pre-screen from the post text", "Claude reads the post first and skips clear mismatches without opening Workana. Fewer page visits look more natural."))),
+    h("section", {class: "panel"}, h("h2", {}, "Telegram account"), tgBox),
+    h("section", {class: "panel"},
+      h("h2", {}, "Workana login"),
+      h("p", {class: "lede"}, b.browser_where === "yours"
+        ? "BidPilot works in your own browser (Settings, Browser), so it uses the Workana login there. Nothing is copied: if Workana asks you to log in, log in in that browser."
+        : "BidPilot applies as you, with your Workana login. It's stored encrypted, never as a plain browser profile."),
+      F.toggle("platforms.workana.enabled", "Bid on Workana projects", "When off, Workana jobs from the feed and searches are skipped. Replies to your Workana clients keep working."),
+      b.browser_where === "yours" ? h("div", {class: "row"},
+        h("span", {class: `chip ${b.browser_connected ? "sent" : "wait"}`}, b.browser_connected ? "Your browser is connected" : b.browser_paired ? "Your browser isn't checking in" : "No browser connected"),
+        h("span", {class: "spacer"}),
+        h("a", {class: "btn", href: "#/settings"}, "Browser settings")) :
+      h("div", {class: "row"},
+        h("span", {class: `chip ${b.workana_session_saved && b.workana_login !== "needed" ? "sent" : "wait"}`}, b.workana_session_saved && b.workana_login !== "needed" ? "Login saved" : "Not logged in"),
+        h("span", {class: "spacer"}),
+        h("button", {class: "btn primary", type: "button", on: {click: workanaLogin}}, b.workana_session_saved ? "Log in again" : "Log in to Workana"),
+        b.workana_session_saved ? h("button", {class: "btn danger", type: "button", on: {click: e => act(e.currentTarget, () => api("/api/workana/logout", {}), "Workana login deleted.").then(() => setTimeout(route, 800))}}, "Log out") : null)),
+    h("section", {class: "panel"},
+      h("h2", {}, "Workana searches"),
+      h("p", {class: "lede"}, "A backup source: BidPilot opens these search pages every few minutes and checks new projects. It visits Workana more often than the Telegram feed does."),
+      F.toggle("search_enabled", "Check my Workana searches"),
+      F.area("search_urls", "Search links", "One per line. Set filters on workana.com, sort by newest, and paste the address.", {lines: true})),
+    freelancerPanel(F, data, sec),
+    freelas99Panel(F, b),
+    h("section", {class: "panel"},
+      h("h2", {}, "Check a single project"),
+      h("p", {class: "lede"}, "Have a project in mind? Paste its link and BidPilot checks it now."),
+      h("button", {class: "btn", type: "button", on: {click: checkLinkDialog}}, icon("link"), "Check a link")),
+    bar);
+}
+
+// Settings, Which projects match: how the safety score is worked out (the points are yours to change)
+function safetyPoints(F) {
+  const n = (k, label) => F.num(`filters.safety_points.${k}`, label, null, {min: 0, max: 100});
+  return h("details", {class: "safety-rule"}, h("summary", {}, "How the safety score is worked out"),
+    h("p", {class: "help"}, "Each project starts at 100. BidPilot takes off these points for each red flag Claude finds (by how serious Claude rates it) and for each client check the client fails (Check the client first). The score never goes below 0. Scam signs aren't counted here: Scam protection decides about those."),
+    h("div", {class: "cols"}, h("div", {class: "cols3"}, n("minor", "Minor red flag"), n("moderate", "Moderate red flag"), n("serious", "Serious red flag")),
+      n("client", "Each client check failed")),
+    h("ul", {class: "insights", style: "margin:6px 0 0"},
+      h("li", {}, h("b", {}, "Serious: "), "unpaid work beyond a short sample; work against the site's rules or the law; work your profile says you don't want; a budget that's a small fraction of the work; an abusive tone."),
+      h("li", {}, h("b", {}, "Moderate: "), "a vague scope; a budget well below the work; a deadline that's hard to meet; scope that will clearly grow; many requirements with no details."),
+      h("li", {}, h("b", {}, "Minor: "), "a tight but doable deadline; a budget a bit low; details missing that you can ask about."),
+      h("li", {}, "With the default points and a safety level of 70: a moderate red flag plus a failed client check (100 − 15 − 15 = 70) still goes out by itself; one serious red flag (100 − 35 = 65) waits for you.")));
+}
+
+// Settings, Prompts: your prompts for proposals and replies (BidPilot's own until you change them)
+const sameText = (a, b) => (a || "").split(/\s+/).join(" ").trim() === (b || "").split(/\s+/).join(" ").trim();
+function promptField(F, data, PD, kind, label, help) {
+  const path = `prompts.${kind}`;
+  if (!(getPath(data, path) || "").trim()) setPath(data, path, PD[kind]);      // empty: BidPilot's own prompt
+  const field = F.area(path, label, help);
+  field.classList.add("prompt-field");
+  const ta = field.querySelector("textarea");
+  ta.style.minHeight = "190px";
+  ta.maxLength = 8000;
+  const chip = h("span", {class: "chip"});
+  field.querySelector("label").append(chip);
+  const reset = h("button", {class: "btn small", type: "button", on: {click: () => {
+    ta.value = PD[kind]; setPath(data, path, PD[kind]); F.touch(); draw(); ta.focus();
+  }}}, "Use BidPilot's prompt");
+  const see = h("button", {class: "btn small", type: "button", on: {click: e => promptPreview(e.currentTarget, kind, ta.value, data)}}, "See the full prompt");
+  const draw = () => {
+    const own = !sameText(ta.value, PD[kind]);
+    chip.textContent = own ? "Your prompt" : "BidPilot's prompt";
+    chip.className = own ? "chip sent" : "chip draft";
+    reset.disabled = !own;
+  };
+  ta.addEventListener("input", draw);
+  ta.after(h("div", {class: "prompt-tools"}, see, reset));
+  draw();
+  return field;
+}
+function promptsPanel(F, data, PD) {
+  return h("section", {class: "panel"}, h("h2", {}, "Prompts"),
+    h("p", {class: "lede"}, "How Claude writes your proposals and replies. Change them as you like. BidPilot always adds your profile, the project or the conversation, the form, the language, your Writing style, and its fixed rules: only facts from your profile, follow the client's instructions, fill the form; in replies, price and scope as in your proposal, nothing outside Workana, no commitments, and the scam check. Where your prompt disagrees with those rules, the rules win."),
+    promptField(F, data, PD, "bid", "Proposal prompt", "Used for every proposal (bid). The quality check follows it too: it won't flag what your prompt asks for."),
+    promptField(F, data, PD, "reply", "Reply prompt", "Used for replies to clients' messages. The first message after you're hired and follow-ups keep their own instructions."));
+}
+async function promptPreview(btn, kind, text, data) {
+  const r = await act(btn, () => api("/api/prompts/preview", {kind, text, settings: data})).catch(() => null);
+  if (!r) return;
+  const at = r.message.indexOf(r.prompt);
+  const message = at < 0 ? r.message : [r.message.slice(0, at), h("mark", {}, r.prompt), r.message.slice(at + r.prompt.length)];
+  const close = modal(h("div", {},
+    h("h2", {}, kind === "bid" ? "The full proposal prompt" : "The full reply prompt"),
+    h("p", {class: "help"}, kind === "bid"
+      ? "What Claude reads to write a proposal, with a sample project. Your prompt is highlighted. Real proposals can also include a pricing note, matching portfolio items, earlier proposals that got replies, and fixes from the quality check."
+      : "What Claude reads to answer a client, with a sample conversation. Your prompt is highlighted. Real replies use the real conversation and the proposal you sent."),
+    h("span", {class: "label"}, "Message"), h("pre", {class: "pre tall"}, message),
+    h("details", {style: "margin-top:12px"}, h("summary", {}, "System prompt (with your profile)"), h("pre", {class: "pre tall"}, r.system)),
+    h("p", {class: "help", style: "margin-top:12px"}, `Claude answers through BidPilot's ${r.tool} tool, which holds the ${kind === "bid" ? "form values, the price and notes for you" : "reply and what BidPilot needs to know about the conversation"}.`),
+    h("div", {class: "row end"}, h("button", {class: "btn primary", type: "button", on: {click: () => close()}}, "Close"))), {wide: true});
+}
+
+// Settings, Writing style: HumanizeAI.pro's website options, given to Claude (its API takes only the text)
+const TONES = [["standard", "Standard"], ["academic", "Academic"], ["simple", "Simple"], ["flowing", "Flowing"], ["informal", "Informal"], ["formal", "Formal"]];
+const LEVELS = [["default", "Default"], ["easy", "Easy to read"], ["fairly_easy", "Fairly easy"], ["fairly_difficult", "Fairly difficult"], ["very_difficult", "Very difficult"]];
+const LENGTHS = [["auto", "As usual"], ["shorter", "Shorten"], ["longer", "Expand"]];
+function stylePanel(F, data) {
+  const ws = data.writing_style;
+  const area = F.area("writing_style.samples", "Your own writing", "Proposals or messages you wrote yourself, from 150 to 1,200 words. Claude copies the style, never the sentences or the facts.");
+  const ta = area.querySelector("textarea");
+  ta.style.minHeight = "170px";
+  const count = h("div", {class: "wordcount", "aria-live": "polite"});
+  const drawCount = () => {
+    const n = (ta.value.match(/\S+/g) || []).length;
+    const off = n > 1200 || (n > 0 && n < 150);
+    count.textContent = `${n.toLocaleString("en-US")} words` + (n > 1200 ? ", 1,200 at most" : off ? ", at least 150 needed" : "");
+    count.style.color = off ? "var(--problem)" : "";
+  };
+  ta.addEventListener("input", drawCount);
+  ta.after(count);
+  drawCount();
+  const custom = F.toggle("writing_style.custom", "Custom style: write like me", "Claude matches the way you write: sentence length, word choice, how you greet and sign off.");
+  const box = h("div", {hidden: !ws.custom}, area);
+  custom.querySelector(".switch").addEventListener("click", () => { box.hidden = !ws.custom; if (ws.custom) ta.focus(); });
+  return h("section", {class: "panel"}, h("h2", {}, "Writing style"),
+    h("p", {class: "lede"}, "How Claude writes your proposals and replies, with the options of HumanizeAI.pro's website. Its API can't take them, so Claude writes in this style, and the humanizer, if it's on, rewords the result."),
+    h("div", {class: "cols3"},
+      F.select("writing_style.tone", "Tone", TONES),
+      F.select("writing_style.level", "Writing level", LEVELS, "How plain or dense it reads."),
+      F.select("writing_style.length", "Length", LENGTHS, "Shorten and Expand work with any tone here.")),
+    custom, box);
+}
+
+// Settings, Claude: the model and thinking effort for writing, and for checking projects and messages
+const CLAUDE_MODELS = {   // id: [name, what it's like, its default effort, always thinks]
+  "claude-fable-5-2": ["Claude Fable 5.2", "The most capable model, and the most expensive: twice the price of Opus.", "high", true],
+  "claude-opus-5-5": ["Claude Opus 5.5", "Very capable. Slower than Sonnet, and costs twice as much.", "medium", true],
+  "claude-sonnet-5-5": ["Claude Sonnet 5.5", "A balance of quality, speed and cost.", "high", false],
+  "claude-haiku-5-5": ["Claude Haiku 5.5", "The fastest and the lowest cost.", "medium", false],
+};
+const EFFORTS = [["off", "Off"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "Extra high"], ["max", "Max"]];
+const EFFORT_HELP = {
+  low: "Thinks briefly, when a project needs it.",
+  medium: "Thinks more on harder projects.",
+  high: "Thinks on most projects. Slower, and more tokens.",
+  xhigh: "Thinks at length. Much slower, with many more tokens: made for long coding work, rarely needed here.",
+  max: "No limit on thinking. The slowest and most expensive level; rarely worth it for proposals.",
+};
+function claudeChoice(F, data, role, title, note) {
+  const mPath = `anthropic.${role}_model`, ePath = `anthropic.${role}_effort`;
+  const known = Object.keys(CLAUDE_MODELS);
+  const cur = getPath(data, mPath) || "";
+  const modelField = F.select(mPath, "Model", [...known.map(k => [k, CLAUDE_MODELS[k][0]]), ["other", "Another model (type its ID)"]]);
+  const msel = modelField.querySelector("select");
+  if (!known.includes(cur)) msel.value = "other";
+  const oid = `s-anthropic-${role}_model_id`;
+  const oin = h("input", {type: "text", id: oid, value: known.includes(cur) ? "" : cur, placeholder: "claude-…", spellcheck: "false", autocomplete: "off"});
+  const otherField = h("div", {class: "field", hidden: known.includes(cur)}, h("label", {for: oid}, "Model ID"), oin,
+    h("span", {class: "help"}, "As Anthropic's docs write it, for example claude-opus-5. If it doesn't take a thinking level, BidPilot uses the closest one it takes."));
+  oin.addEventListener("input", () => { setPath(data, mPath, oin.value.trim()); F.touch(); });
+  const effortField = F.select(ePath, "Thinking effort", EFFORTS);
+  const esel = effortField.querySelector("select");
+  const mhelp = h("span", {class: "help"}), ehelp = h("span", {class: "help"});
+  modelField.append(mhelp);
+  effortField.append(ehelp);
+  const draw = () => {
+    const m = msel.value === "other" ? null : CLAUDE_MODELS[msel.value];
+    otherField.hidden = msel.value !== "other";
+    mhelp.textContent = m ? m[1] : "Any Claude model your API key can use.";
+    esel.querySelector('option[value="off"]').textContent = m && m[3] ? `Default (${m[2]})` : "Off";
+    const e = esel.value || "off";
+    ehelp.textContent = e !== "off" ? EFFORT_HELP[e]
+      : m && m[3] ? `${m[0]} always thinks first; Default leaves it at its own level, ${m[2]}.`
+      : m ? "Answers right away, without thinking first: the quickest and lowest cost."
+      : "Answers right away where the model allows it; a model that always thinks stays at its own level.";
+  };
+  msel.addEventListener("change", () => {
+    if (msel.value === "other") { setPath(data, mPath, oin.value.trim()); setTimeout(() => oin.focus(), 0); }
+    draw();
+  });
+  esel.addEventListener("change", draw);
+  draw();
+  return h("div", {}, h("h3", {class: "sub"}, title), h("p", {class: "help", style: "margin:0 0 10px"}, note),
+    h("div", {class: "cols"}, modelField, effortField), otherField);
+}
+function claudePanel(F, data) {
+  return h("section", {class: "panel"}, h("h2", {}, "Claude"),
+    h("p", {class: "lede"}, "Which Claude models BidPilot uses, and how much they think before answering. Thinking can make proposals better on harder projects; it's slower and uses more tokens, which your Anthropic account pays for."),
+    claudeChoice(F, data, "write", "Writing proposals and replies", "Also your profile from Workana or a resume, and the connects plan."),
+    claudeChoice(F, data, "match", "Checking projects and messages", "Runs on every project and every client message, so a fast, low-cost model is usually enough."));
+}
+
+// Settings, Humanizer: with a HumanizeAI.pro key (hai_...), the key is all it needs
+function humanizerPanel(F, data) {
+  const toggle = F.toggle("humanizer.enabled", "Use the humanizer", "Proposals and replies are reworded before they're sent. When off, Claude's text is used as is.");
+  const keyLine = h("span", {class: "val"}, "…");
+  const keyBtn = h("button", {class: "btn small", type: "button"}, "Add key");
+  const drawKey = () => api("/api/keys").then(({keys}) => {
+    const k = keys.find(x => x.name === "humanizer_api_key") || {};
+    keyLine.textContent = k.set ? `${k.masked} (saved, encrypted)` : "Not added yet";
+    keyBtn.textContent = k.set ? "Change key" : "Add key";
+  }).catch(() => { keyLine.textContent = ""; });
+  drawKey();
+  keyBtn.addEventListener("click", () => humanizerKeyDialog(() => {
+    drawKey();
+    setPath(data, "humanizer.enabled", true);                     // (turned on by the server too)
+    const sw = toggle.querySelector(".switch");
+    if (sw) sw.setAttribute("aria-checked", "true");
+  }));
+  const test = h("button", {class: "btn", type: "button"}, "Test the humanizer");
+  test.addEventListener("click", () => {
+    if (dirty) return toast("Save your changes first, then test.");
+    humanizerTest();
+  });
+  return h("section", {class: "panel"}, h("h2", {}, "Humanizer"),
+    h("p", {class: "lede"}, "Rewords Claude's proposals and replies through your humanizer. With a HumanizeAI.pro key (it starts with hai_), the key is all it needs. If a rewrite drops a keyword the client asked for, a number or a link, Claude's text is used instead."),
+    h("p", {class: "callout"}, "HumanizeAI.pro's API takes only the text: its docs say it works like the website's “ultra” run, so Writing level, Tone, Rewrite level and Custom style can't be sent to it. Set the tone, writing level, length and your own style under Writing style, above: Claude writes that way before the humanizer rewords it."),
+    toggle,
+    h("div", {class: "keyrow", style: "margin:6px 0 14px"}, h("span", {class: "name"}, "Humanizer API key"), keyLine, h("span", {class: "acts"}, keyBtn)),
+    h("div", {class: "cols"},
+      F.select("humanizer.service", "Service", [["auto", "Tell from my key"], ["humanizeai_pro", "HumanizeAI.pro"], ["custom", "Another service (set it up below)"]],
+        "Tell from my key: HumanizeAI.pro keys start with hai_. Any other key uses the fields under Another service."),
+      F.num("humanizer.min_chars", "Leave texts shorter than this as written (characters)", "HumanizeAI.pro also needs more than 30 words.", {min: 0})),
+    h("div", {class: "row", style: "margin-bottom:12px"}, test, h("span", {class: "help"}, "Sends one sample paragraph, which uses one request of your humanizer's credits.")),
+    h("details", {}, h("summary", {style: "cursor:pointer;font-weight:600"}, "Another service: endpoint and fields"),
+      h("div", {style: "margin-top:14px"},
+        h("div", {class: "cols"},
+          F.text("humanizer.url", "Endpoint URL", "From your humanizer account's API page."),
+          F.text("humanizer.output_path", "Where the result is in the response", "For example output or data.text.")),
+        h("div", {class: "cols3"},
+          F.text("humanizer.auth_header", "Key header", "Often Authorization or x-api-key."),
+          F.text("humanizer.auth_prefix", "Key prefix", "“Bearer ” for Authorization; empty for x-api-key."),
+          F.text("humanizer.text_field", "Text field name")),
+        F.area("humanizer.extra_body", "Extra request fields (JSON)", "For example {\"mode\": \"standard\"}.", {json: true}))));
+}
+// Saving a key needs a fresh 2FA code (like on Keys & security); saving the humanizer's key also turns it on
+function humanizerKeyDialog(done) {
+  const val = h("input", {type: "password", id: "hzkey", autocomplete: "off", spellcheck: "false", placeholder: "hai_live_…"});
+  const code = S && S.elevated_for ? null : h("input", {type: "text", class: "code", id: "hzcode", inputmode: "numeric", autocomplete: "one-time-code"});
+  const err = h("p", {class: "help", role: "alert", style: "color:var(--problem);min-height:1.2em"});
+  const save = h("button", {class: "btn primary", type: "submit"}, "Save and turn on");
+  const close = modal(h("form", {on: {submit: async e => {
+    e.preventDefault();
+    if (!val.value.trim()) { err.textContent = "Paste your humanizer API key."; return; }
+    save.disabled = true; err.textContent = "";
+    try {
+      if (code) { await api("/api/elevate", {code: code.value}); S.elevated_for = 300; }
+      await api("/api/keys/set", {name: "humanizer_api_key", value: val.value.trim(), force: true});
+      await api("/api/humanizer/use", {on: true});
+      close();
+      toast(val.value.trim().startsWith("hai_") ? "Saved. Proposals and replies go through HumanizeAI.pro now." : "Saved, and the humanizer is on.");
+      done && done();
+    } catch (x) { err.textContent = x.message; save.disabled = false; if (code) code.select(); }
+  }}},
+    h("h2", {}, "Humanizer API key"),
+    h("p", {class: "muted"}, "Stored encrypted on this computer, like your other keys. A HumanizeAI.pro key starts with hai_live_ (from your HumanizeAI.pro account's API page)."),
+    h("div", {class: "field"}, h("label", {for: "hzkey"}, "API key"), val, h("span", {class: "help"}, "Typing is hidden.")),
+    code ? h("div", {class: "field"}, h("label", {for: "hzcode"}, "2FA code"), code, h("span", {class: "help"}, "From your authenticator app (or a recovery code): keys always need one.")) : null,
+    err,
+    h("div", {class: "row end"}, h("button", {class: "btn quiet", type: "button", on: {click: () => close()}}, "Cancel"), save)));
+  setTimeout(() => val.focus(), 30);
+}
+async function humanizerTest() {
+  const box = h("div", {}, h("h2", {}, "Test the humanizer"),
+    h("p", {class: "help", role: "status"}, "Sending a sample paragraph… HumanizeAI.pro can take up to a minute."));
+  const close = modal(box, {wide: true});
+  const r = await api("/api/humanizer/test", {}).catch(x => ({ok: false, error: x.message, before: ""}));
+  box.replaceChildren(h("h2", {}, "Test the humanizer"),
+    r.ok ? h("div", {class: "callout good"}, `${r.service} answered in ${r.seconds} s.`) : h("div", {class: "callout bad"}, r.error || "That didn't work."),
+    r.ok ? h("div", {class: "cols"},
+      h("div", {}, h("span", {class: "label"}, "Claude's text"), h("pre", {class: "pre"}, r.before)),
+      h("div", {}, h("span", {class: "label"}, `After ${r.service}`), h("pre", {class: "pre"}, r.text))) : null,
+    h("div", {class: "row end"}, h("button", {class: "btn primary", type: "button", on: {click: () => close()}}, "Close")));
+}
+function connectsPanel(F, data) {
+  const c = S && S.bot ? S.bot.connects : null, plan = S && S.bot ? S.bot.plan : null;
+  const r = c ? c.rules : null;
+  const day = iso => new Date(iso).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit"});
+  const rulesList = r ? h("ul", {class: "insights", style: "margin:4px 0 12px"},
+    h("li", {}, `Weekly connects: matches of ${r.normal_min_score}+${c && c.known ? `, about ${c.daily_target} a day` : ""}.`),
+    h("li", {}, `In the last ${r.leftover_hours} hours before Monday${c && c.known ? ` (from ${day(new Date(new Date(c.renews_at) - r.leftover_hours * 36e5))})` : ""}: weekly connects that would be lost go to matches of ${r.leftover_min_score}+ with at most ${r.max_bids_low_match} bids.`),
+    h("li", {}, `Extra connects: matches of ${r.extra_min_score}+, up to ${r.extra_per_week} a week; the last ${r.extra_keep} only for 92+.`),
+    Object.keys(r.category_adjust || {}).length ? h("li", {}, "By kind of work: " + Object.entries(r.category_adjust).map(([k, v]) => `${k} ${v > 0 ? "+" : ""}${v}`).join(", ") + " to the score needed.") : null) : null;
+  const facts2 = c && c.known ? h("div", {class: "facts", style: "margin-top:0"},
+    [[`${c.weekly_left}/${c.weekly_total}`, "weekly left"], [c.extra_left ?? "–", "extra left"], [c.level || "–", "level"],
+     [c.ranking || "–", "ranking"], [c.plan || "–", "plan"], [c.read_at ? ago(c.read_at) : "–", c.source === "you" ? "entered by you" : "read from Workana"]]
+      .map(([v, l]) => h("div", {}, h("b", {style: "font-size:1.25rem"}, String(v)), h("small", {}, l)))) : null;
+  const enter = () => {
+    const wl = h("input", {type: "number", id: "cwl", min: 0, value: c && c.known ? c.weekly_left : ""});
+    const wt = h("input", {type: "number", id: "cwt", min: 0, value: c && c.known ? c.weekly_total : ""});
+    const ex = h("input", {type: "number", id: "cex", min: 0, value: c && c.known && c.extra_left !== null ? c.extra_left : ""});
+    const close = modal(h("form", {on: {submit: async e => {
+      e.preventDefault();
+      try { await api("/api/connects/set", {weekly_left: wl.value, weekly_total: wt.value, extra: ex.value}); close(); toast("Saved."); await poll(); route(); }
+      catch (x) { toast(x.message, "error"); }
+    }}},
+      h("h2", {}, "Your connects"),
+      h("p", {class: "muted"}, "As Workana shows them under Available connects."),
+      h("div", {class: "cols3"}, h("div", {class: "field"}, h("label", {for: "cwl"}, "Weekly left"), wl),
+        h("div", {class: "field"}, h("label", {for: "cwt"}, "Weekly per week"), wt), h("div", {class: "field"}, h("label", {for: "cex"}, "Extra"), ex)),
+      h("div", {class: "row end"}, h("button", {class: "btn quiet", type: "button", on: {click: () => close()}}, "Cancel"), h("button", {class: "btn primary", type: "submit"}, "Save"))));
+  };
+  return h("section", {class: "panel"}, h("h2", {}, "Workana connects and plan"),
+    h("p", {class: "lede"}, "One proposal costs one connect. Weekly connects renew every Monday and unused ones are lost; extra connects don't come back, and Workana uses them only after the weekly ones. So weekly connects go to good matches, leftovers before Monday go to weaker ones, and extras wait for strong matches."),
+    h("p", {class: "callout"}, c ? c.line : "Turn this on to plan your connects."),
+    facts2,
+    h("div", {class: "row", style: "margin-bottom:16px"},
+      h("button", {class: "btn", type: "button", on: {click: e => act(e.currentTarget, () => api("/api/connects/read", {}), "Reading your connects on Workana.")}}, icon("refresh"), "Read from Workana now"),
+      h("button", {class: "btn", type: "button", on: {click: enter}}, "Enter them myself")),
+    F.toggle("connects.enabled", "Plan my Workana connects"),
+    F.toggle("connects.read_from_workana", "Read them from Workana", "Every few hours, from your Workana pages (the panel with your level and connects). Patterns first; Claude only if Workana changed its wording."),
+    h("h3", {class: "sec-title", style: "font-size:1.3rem;margin:12px 0 4px"}, "The plan"),
+    F.toggle("autopilot.enabled", "Let Claude plan how to use them", "About once a day and after Monday's renewal, Claude looks at your connects, how many good projects arrive, and which proposals got answers, then adjusts the scores below. It never changes your send mode or daily limit."),
+    plan && plan.summary ? h("div", {class: "callout good"}, plan.summary) : null,
+    rulesList,
+    plan && (plan.advice || []).length ? h("div", {}, h("span", {class: "label"}, "Claude's advice"), h("ul", {class: "insights", style: "margin:4px 0 12px"}, plan.advice.map(a => h("li", {}, a)))) : null,
+    h("div", {class: "row", style: "margin-bottom:16px"},
+      h("button", {class: "btn", type: "button", on: {click: e => act(e.currentTarget, () => api("/api/plan/make", {}), "Planning now. The new plan shows here in a minute.").then(() => setTimeout(route, 20000))}}, "Make a new plan now"),
+      plan ? h("span", {class: "help"}, `Made ${ago(plan.made_at)}.`) : h("span", {class: "help"}, "No plan yet: the rules below apply.")),
+    h("details", {}, h("summary", {style: "cursor:pointer;font-weight:600"}, "Your rules (the plan starts from these, and never goes below the lowest score)"),
+      h("div", {style: "margin-top:14px"},
+        h("div", {class: "cols3"},
+          F.num("autopilot.floor_score", "Never bid below this score", "Not even with the plan or leftover connects.", {min: 0, max: 100}),
+          F.num("connects.leftover_min_score", "Score for leftover weekly connects", null, {min: 0, max: 100}),
+          F.num("connects.leftover_hours", "Leftovers start this many hours before Monday", null, {min: 6, max: 96})),
+        h("div", {class: "cols3"},
+          F.num("connects.max_bids_low_match", "Weaker matches: at most this many bids", "Crowded projects rarely pay off.", {min: 0}),
+          F.num("connects.extra_min_score", "Score for extra connects", null, {min: 0, max: 100}),
+          F.num("connects.extra_per_week", "Extra connects per week, at most", null, {min: 0})),
+        h("div", {class: "cols3"},
+          F.num("connects.extra_keep", "Keep this many extras for 92+ matches", null, {min: 0}),
+          F.num("connects.read_every_hours", "Read connects every (hours)", null, {min: 1}),
+          F.num("autopilot.every_hours", "Plan every (hours)", null, {min: 6})),
+        F.area("connects.pages", "Workana pages to read connects from", "One address per line. If BidPilot can't find your connects, open the page where Workana shows them and paste its address here.", {lines: true}))));
+}
+function freelancerPanel(F, data, sec) {
+  const hasToken = !!(S && S.keys.freelancer_oauth_token);
+  const out = h("div", {class: "testlist"});
+  const test = h("button", {class: "btn", type: "button", on: {click: async e => {
+    fill(out, h("p", {class: "muted"}, "Asking Freelancer.com…"));
+    try {
+      const r = await act(e.currentTarget, () => api("/api/freelancer/test", {}));
+      fill(out, h("p", {class: "callout good"}, `Connected as ${r.user}. Newest projects for your search (with your saved settings):`),
+        r.projects.length ? r.projects.map(p => h("div", {}, h("a", {href: p.url, target: "_blank", rel: "noopener noreferrer"}, p.title)))
+          : h("p", {class: "muted"}, "No active projects match. Try broader search words."));
+    } catch (x) { fill(out, h("p", {class: "callout bad"}, x.message)); }
+  }}}, "Test the connection");
+  return h("section", {class: "panel"},
+    h("h2", {}, "Freelancer.com"),
+    h("p", {class: "lede"}, "Through Freelancer.com's official API: no browser window and no page reading. Claude checks and writes the same way as on Workana. Hires are tracked when a client awards you; messages there aren't answered automatically."),
+    h("div", {class: "row", style: "margin-bottom:14px"},
+      h("span", {class: `chip ${hasToken ? "sent" : "wait"}`}, hasToken ? "Access token saved" : "No access token"),
+      h("span", {class: "help"}, hasToken ? "It's in Keys & security, encrypted." : "Create one on Freelancer.com's developer site (developers.freelancer.com) with permission to place bids, then add it in "),
+      hasToken ? null : h("a", {href: "#/security"}, "Keys & security")),
+    F.toggle("platforms.freelancer.enabled", "Find and bid on Freelancer.com projects", "Uses your mode (dry run, approve, auto), filters, client check and bid budget, like Workana."),
+    h("div", {class: "cols"},
+      F.text("platforms.freelancer.query", "Search words", "Like python automation, or llm chatbot. Keep it specific."),
+      F.seg("platforms.freelancer.project_types", "Kinds of projects", [["fixed,hourly", "Both"], ["fixed", "Fixed price"], ["hourly", "Hourly"]], null, {list: true})),
+    h("div", {class: "cols3"},
+      F.num("platforms.freelancer.min_avg_price", "Minimum average budget", "In the project's currency, as Freelancer.com filters it. 0 = any.", {min: 0}),
+      F.num("platforms.freelancer.check_minutes", "Check every (minutes)", null, {min: 5}),
+      F.num("platforms.freelancer.max_per_check", "New projects per check, at most", null, {min: 1, max: 50})),
+    h("div", {class: "row"}, test, h("span", {class: "help"}, "Save your changes first; the test uses the saved search.")),
+    out);
