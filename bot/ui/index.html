@@ -1998,3 +1998,403 @@ function freelancerPanel(F, data, sec) {
       F.num("platforms.freelancer.max_per_check", "New projects per check, at most", null, {min: 1, max: 50})),
     h("div", {class: "row"}, test, h("span", {class: "help"}, "Save your changes first; the test uses the saved search.")),
     out);
+}
+function freelas99Panel(F, b) {
+  const saved = (b.site_login || {}).freelas99 === "saved", needed = (b.site_login || {}).freelas99 === "needed";
+  return h("section", {class: "panel"},
+    h("div", {class: "row"}, h("h2", {style: "margin:0"}, "99Freelas"), h("span", {class: "chip draft"}, "Experimental")),
+    h("p", {class: "lede", style: "margin-top:6px"}, "Through the browser, like Workana. Built without access to the real site, so start in dry-run mode and check the first drafts. 99Freelas's terms may not allow automated proposals: that choice is yours."),
+    F.toggle("platforms.freelas99.enabled", "Find and bid on 99Freelas projects", "99Freelas links in the Telegram feed are checked too while this is on."),
+    h("div", {class: "row", style: "margin-bottom:14px"},
+      h("span", {class: `chip ${saved ? "sent" : needed ? "wait" : ""}`}, saved ? "Login saved" : needed ? "Login needed" : "Login not checked yet"),
+      h("span", {class: "spacer"}),
+      h("button", {class: "btn", type: "button", on: {click: () => siteLogin("freelas99")}}, "Log in to 99Freelas")),
+    h("div", {class: "cols"},
+      F.area("platforms.freelas99.search_urls", "Search links", "One per line. Set filters on 99freelas.com.br and paste the address.", {lines: true}),
+      F.num("platforms.freelas99.check_minutes", "Check every (minutes)", null, {min: 5})));
+}
+
+// ------------------------------------------------------------------ Settings
+async function pageSettings(main) {
+  const {settings, prompt_defaults: PD} = await api("/api/settings");
+  if (!S) S = await api("/api/state");
+  const data = JSON.parse(JSON.stringify(settings));
+  const bar = saveBar(async btn => {
+    await act(btn, () => api("/api/settings", {settings: data}), "Settings saved.");
+    dirty = false; bar.hidden = true; poll();
+  }, () => { dirty = false; route(); });
+  const F = makeForm(data, () => { bar.hidden = false; });
+  const modes = h("div", {class: "modes", role: "radiogroup", "aria-label": "Mode"});
+  const drawModes = () => modes.replaceChildren(...Object.entries(MODES).map(([k, [name, desc]]) =>
+    h("button", {type: "button", role: "radio", class: "mode-opt", "aria-checked": String(data.mode === k), on: {click: () => { data.mode = k; dirty = true; bar.hidden = false; drawModes(); }}},
+      h("b", {}, name), h("span", {}, desc))));
+  drawModes();
+  const hours = Array.from({length: 25}, (_, i) => [i, `${String(i).padStart(2, "0")}:00`]);
+  fill(main, 
+    h("div", {class: "page-head"}, h("div", {}, h("h1", {class: "page-title"}, "Settings"),
+      h("p", {class: "page-sub"}, "How BidPilot chooses projects and how it sends. Changes apply within a few seconds of saving."))),
+    h("section", {class: "panel"}, h("h2", {}, "How proposals are sent"),
+      h("p", {class: "lede"}, "Start with dry run, move to approve once the drafts look right, then auto."), modes),
+    repliesPanel(data, F, () => { dirty = true; bar.hidden = false; }),
+    h("section", {class: "panel"}, h("h2", {}, "Which projects match"),
+      h("p", {class: "lede"}, "Claude scores every project from 0 to 100 against your profile. Every project at or above your minimum score gets a proposal. BidPilot also works out each project's safety score. If it's below your safety level, or a check below flags the project, BidPilot doesn't send the proposal by itself: the draft waits for you in Review with the reasons."),
+      F.range("filters.min_score", "Minimum match score", "Below this, projects are skipped (you can still ask for a proposal on any of them). 70 is a good start.", 0, 100),
+      F.range("filters.safety_level", "Safety level", "BidPilot sends a proposal by itself only when the project's safety score is at least this. 100: only projects where nothing was found. 0: every match, whatever its red flags (Scam protection still applies).", 0, 100, "%"),
+      safetyPoints(F),
+      F.select("filters.on_fail", "Matches below your safety level, or flagged by a check", [["hold", "Write the proposal and hold it for me"], ["skip", "Skip them"]],
+        "The checks: your safety level, the budget, the bids already, and your connects plan. Scam signs also have their own setting, under Scam protection."),
+      h("div", {class: "cols"},
+        F.num("filters.min_budget_usd", "Flag budgets below (USD)", "Unknown budgets pass.", {min: 0}),
+        F.num("filters.max_existing_bids", "Flag projects with more than this many bids", "Crowded projects rarely pay off.", {min: 0})),
+      h("div", {class: "cols"},
+        F.chips("filters.languages", "Languages you answer in", "Two-letter codes, like en, es, pt. Projects in other languages are skipped.", {lower: true}),
+        F.chips("filters.exclude_keywords", "Skip projects that mention", "Words or phrases, like wordpress theme."))),
+    h("section", {class: "panel"}, h("h2", {}, "Check the client first"),
+      h("p", {class: "lede"}, "Uses what the project page shows about the client. Facts the page doesn't show never count against a client. Each check a client fails takes points off the project's safety score (15 unless you change it, under Which projects match)."),
+      F.toggle("client_check.enabled", "Check clients before bidding"),
+      h("div", {class: "cols"},
+        F.num("client_check.min_rating", "Flag clients rated below", "Out of 5, only for clients who have reviews. 0 turns it off.", {min: 0, max: 5, step: "0.1"}),
+        F.num("client_check.min_hire_rate", "Flag clients who hire on fewer than (% of their projects)", "Only for clients with 3 or more projects. 0 turns it off.", {min: 0, max: 100})),
+      F.toggle("client_check.require_payment_verified", "Flag clients whose payment method isn't verified"),
+      F.toggle("client_check.skip_new_clients", "Flag brand-new clients", "No reviews and no earlier projects. New clients hire too, so this is off by default.")),
+    connectsPanel(F, data),
+    h("section", {class: "panel"}, h("h2", {}, "Writing proposals"),
+      h("p", {class: "lede"}, "What Claude uses besides your profile, and the check every proposal passes before it's sent."),
+      h("div", {class: "cols3"},
+        F.num("pricing.hourly_rate_usd", "Your hourly rate (USD)", "With Claude's estimate of the hours, this tells what a project is worth to you. 0 = not set.", {min: 0}),
+        F.num("pricing.min_project_usd", "Smallest fixed price you'll offer (USD)", "0 = no minimum.", {min: 0}),
+        F.select("pricing.strategy", "Where to price in the client's budget", [["auto", "Learn from answers"], ["competitive", "Lower end"], ["balanced", "Middle"], ["premium", "Upper end"]],
+          "Learn from answers starts in the middle and moves toward the prices that got answers, once there are 5.")),
+      F.toggle("learning.use_examples", "Learn from proposals that got answers", "Claude sees up to two of your earlier proposals that got a reply (same kind of work and language first), as examples of what works."),
+      F.toggle("quality_check.enabled", "Check every proposal before it's sent", "A second, low-cost Claude pass. Problems get one rewrite; if they remain, the proposal waits in Review, even in auto mode."),
+      F.range("quality_check.min_score", "Quality needed to send", "75 is a good start.", 0, 100),
+      F.toggle("duplicate_check.enabled", "Don't send near-copies of recent proposals", "Sites and clients notice the same text sent again and again."),
+      h("div", {class: "cols"},
+        F.pct("duplicate_check.threshold", "Counts as a near-copy from", "The share of phrases two proposals have in common.", 20, 100),
+        F.num("duplicate_check.days", "Compare with the last (days)", null, {min: 1, max: 365})),
+      h("p", {class: "help"}, "Your work samples are on the ", h("a", {href: "#/portfolio"}, "Portfolio"), " page.")),
+    promptsPanel(F, data, PD),
+    stylePanel(F, data),
+    humanizerPanel(F, data),
+    claudePanel(F, data),
+    h("section", {class: "panel"}, h("h2", {}, "Bids on other sites"),
+      h("p", {class: "lede"}, "For sites with a monthly number of proposals, like Freelancer.com: spreads them over the month and keeps a reserve for great matches. Workana connects are planned above."),
+      S && bidsLine(S.bot) ? h("p", {class: "callout"}, bidsLine(S.bot)) : null,
+      F.toggle("bid_budget.enabled", "Pace my bids"),
+      h("div", {class: "cols"},
+        F.num("bid_budget.monthly_bids", "Proposals my plan gives me per month", "When the proposal form shows how many you have left, BidPilot uses that number instead.", {min: 0}),
+        F.num("bid_budget.renews_on_day", "They renew on day", "Day of the month.", {min: 1, max: 31})),
+      h("div", {class: "cols"},
+        F.num("bid_budget.reserve_percent", "Keep in reserve (%)", null, {min: 0, max: 90}),
+        F.num("bid_budget.reserve_min_score", "Match score needed for the reserve", "Also used once today's share of bids is spent.", {min: 0, max: 100})),
+      F.seg("bid_budget.platforms", "Count bids on", [["workana", "Workana"], ["freelancer", "Freelancer.com"], ["freelancer,workana", "Both"]], null, {list: true})),
+    h("section", {class: "panel"}, h("h2", {}, "Pace and limits"),
+      h("div", {class: "cols3"},
+        F.num("limits.max_bids_per_day", "Proposals per day, at most", null, {min: 0}),
+        F.num("limits.min_delay_seconds", "Pause between proposals, from (seconds)", null, {min: 0}),
+        F.num("limits.max_delay_seconds", "to (seconds)", "A random pause in this range looks natural.", {min: 0})),
+      h("div", {class: "cols3"},
+        h("div", {}, h("span", {class: "label"}, "Active hours"), h("div", {class: "row", style: "margin-top:6px"},
+          (() => { const s = h("select", {"aria-label": "Start hour"}, hours.slice(0, 24).map(([v, l]) => h("option", {value: v}, l)));
+            s.value = String(data.limits.active_hours[0]);
+            s.addEventListener("change", () => { data.limits.active_hours[0] = Number(s.value); dirty = true; bar.hidden = false; }); return s; })(),
+          h("span", {}, "to"),
+          (() => { const s = h("select", {"aria-label": "End hour"}, hours.slice(1).map(([v, l]) => h("option", {value: v}, l)));
+            s.value = String(data.limits.active_hours[1]);
+            s.addEventListener("change", () => { data.limits.active_hours[1] = Number(s.value); dirty = true; bar.hidden = false; }); return s; })()),
+          h("p", {class: "help", style: "margin-top:6px"}, "Outside these hours new jobs wait.")),
+        F.num("limits.poll_minutes", "Check messages and searches every (minutes)", null, {min: 1}),
+        F.num("limits.max_new_projects_per_cycle", "New projects per search check, at most", null, {min: 1}))),
+    h("section", {class: "panel"}, h("h2", {}, "Follow-ups and won projects"),
+      h("p", {class: "lede"}, "A single, polite follow-up when a client goes quiet after your last message, never more than one per conversation. Workana only: a conversation must already exist."),
+      F.seg("follow_ups.mode", "Follow-ups", [["off", "Off"], ["approve", "Ask me first"], ["auto", "Automatic"]]),
+      F.num("follow_ups.after_days", "Follow up after this many days without an answer", null, {min: 1, max: 30}),
+      h("p", {class: "lede", style: "margin-top:8px"}, "When a client hires you, BidPilot plans the work in Won projects, drafts your first message for your approval and reminds you before deadlines."),
+      h("div", {class: "cols"},
+        F.num("wins.default_delivery_days", "Deadline when none was agreed (days)", null, {min: 1}),
+        F.chips("wins.remind_days_before", "Remind me this many days before a deadline", "Numbers, like 3 and 1. Press Enter after each."))),
+    h("section", {class: "panel"}, h("h2", {}, "Alerts on your phone"),
+      h("p", {class: "lede"}, "Your own Telegram bot can send you alerts, with Send and Skip buttons for drafts. Its token is in Keys & security."),
+      h("div", {class: "cols"},
+        F.text("notify.telegram_chat_id", "Your Telegram chat id", "Message your bot once, then open api.telegram.org/bot<token>/getUpdates and copy chat id."),
+        h("div", {}, F.toggle("notify.check_workana_inbox", "Tell me about new Workana messages", "BidPilot looks at your Workana inbox regularly."))),
+      F.toggle("digest.enabled", "Morning summary", "Yesterday's proposals, answers and hires, what waits for you, deadlines and bids left, on your alert bot."),
+      h("div", {class: "cols"},
+        F.text("digest.time", "Send it at", "24-hour time, like 08:30.", {placeholder: "08:30", maxlength: 5}),
+        h("div", {class: "field"}, h("span", {class: "label"}, "Try it"), h("div", {class: "row"},
+          h("button", {class: "btn", type: "button", on: {click: e => act(e.currentTarget, () => api("/api/digest/send", {}), "Sending the summary to Telegram.")}}, "Send one now")))),
+      F.toggle("email.enabled", "Forward Workana emails", "Reads your mailbox (IMAP) for emails from Workana. They stay unread. The app password is in Keys & security."),
+      h("div", {class: "cols3"},
+        F.text("email.username", "Email address"), F.text("email.imap_host", "IMAP server", "Gmail: imap.gmail.com"), F.text("email.from_contains", "From address contains"))),
+    h("section", {class: "panel"}, h("h2", {}, "Safety"),
+      h("p", {class: "lede"}, "BidPilot stops by itself when something looks wrong, and tells you on Telegram. Press Start when it's fine again."),
+      F.toggle("safety.auto_pause", "Pause on warning signs", "A captcha (“prove you're human”), a message about your account, or several errors in a row."),
+      h("div", {class: "cols"},
+        F.num("safety.max_errors_in_row", "Errors in a row before pausing", null, {min: 0}),
+        F.num("safety.no_reply_alert_after", "Alert after this many proposals with no answer", "Workana proposals sent 3 or more days ago, in a row. Needs Replies to clients on. 0 turns it off.", {min: 0})),
+      F.toggle("safety.pause_on_no_replies", "Also pause bidding when that happens")),
+    h("section", {class: "panel"}, h("h2", {}, "Scam protection"),
+      h("p", {class: "lede"}, "Claude checks every post and client message for scam signs: moving the talk or payment outside Workana, asking you to pay a fee, pay-per-like tasks, requests for your wallet, documents or account, and 'test projects' that ask you to install or run their code. Contact details in a post always count."),
+      h("div", {class: "cols"},
+        F.select("scam.likely", "Likely scams", [["hold", "Write the proposal and hold it for me"], ["skip", "Skip them"]]),
+        F.select("scam.possible", "Possible scams", [["hold", "Write the proposal and hold it for me"], ["skip", "Skip them"], ["allow", "Treat them like other projects"]])),
+      F.toggle("scam.alert", "Tell me on Telegram", "With the reasons, for posts and client messages."),
+      h("p", {class: "help"}, "Client messages with scam signs always wait for you: BidPilot never replies to them on its own, never opens their links or files, and never follows up in those conversations.")),
+    h("section", {class: "panel"}, h("h2", {}, "Browser"),
+      F.select("browser.where", "Where BidPilot opens Workana", [["yours", "Your browser, in a background tab"], ["own", "A browser window of BidPilot's own"]],
+        "Your browser: BidPilot opens each project in a new background tab of the browser connected below, uses the Workana login there, and closes the tab when it's done. Messages and replies go the same way. Leave that browser open while BidPilot works. A window of its own is only for a computer where you don't keep a browser open."),
+      connectorBox(),
+      h("div", {class: "cols"},
+        F.toggle("browser.headless", "Show BidPilot's own window while working", "Only when BidPilot uses a window of its own.", {invert: true}),
+        F.select("browser.channel", "Browser for BidPilot's own window", [["", "Built-in Chromium"], ["chrome", "Google Chrome"], ["msedge", "Microsoft Edge"]])),
+      F.num("ui.port", "Interface port", "Takes effect after restarting BidPilot.", {min: 1024, max: 65535})),
+    bar);
+}
+
+function languagesSection(data, touched) {
+  const ar = data.auto_reply;
+  ar.my_languages = ar.my_languages || ["en"];
+  const box = h("div", {class: "langs"});
+  const draw = () => {
+    const mine = ar.my_languages;
+    if (!mine.includes(ar.main_language)) ar.main_language = mine[0];
+    const pills = Object.keys(LANGS).slice(0, 12).concat(mine.filter(c => !Object.keys(LANGS).slice(0, 12).includes(c)));
+    const other = h("input", {type: "text", maxlength: 2, placeholder: "xx", "aria-label": "Another language code", style: "width:64px"});
+    other.addEventListener("keydown", e => {
+      const v = other.value.trim().toLowerCase();
+      if (e.key === "Enter" && /^[a-z]{2}$/.test(v)) { e.preventDefault(); if (!mine.includes(v)) mine.push(v); touched(); draw(); }
+    });
+    const seg = (key, opts) => h("div", {class: "tabs", role: "radiogroup"}, opts.map(([v, l]) =>
+      h("button", {type: "button", role: "radio", "aria-checked": String(ar[key] === v),
+        on: {click: () => { ar[key] = v; touched(); draw(); }}}, l)));
+    const mainSel = h("select", {"aria-label": "Main reply language", style: "max-width:260px"}, mine.map(c => h("option", {value: c}, lname(c))));
+    mainSel.value = ar.main_language;
+    mainSel.addEventListener("change", () => { ar.main_language = mainSel.value; touched(); draw(); });
+    box.replaceChildren(
+      h("div", {class: "field"}, h("span", {class: "label"}, "Your languages"),
+        h("div", {class: "row"}, pills.map(c => h("button", {type: "button", class: "langpill", "aria-pressed": String(mine.includes(c)),
+          on: {click: () => {
+            if (mine.includes(c)) { if (mine.length > 1) mine.splice(mine.indexOf(c), 1); else return toast("Keep at least one language.", "error"); }
+            else mine.push(c);
+            touched(); draw();
+          }}}, lname(c))), other),
+        h("span", {class: "help"}, "The languages you can write in. Type a two-letter code and press Enter to add one that isn't listed.")),
+      h("div", {class: "cols"},
+        h("div", {class: "field"}, h("span", {class: "label"}, "Reply language"),
+          seg("reply_language", [["match", "Match the client"], ["fixed", "Always one language"]]),
+          h("span", {class: "help"}, ar.reply_language === "fixed" ? "Every reply uses the language below." : "Replies use the client's language when it's one of yours.")),
+        h("div", {class: "field"}, h("span", {class: "label"}, ar.reply_language === "fixed" ? "Always reply in" : "When the client's language isn't one of yours, reply in"), mainSel)),
+      h("div", {class: "field"}, h("span", {class: "label"}, "When a client asks for a specific language"),
+        seg("client_requests", [["mine", "Switch if it's one of my languages"], ["any", "Always switch to the language they ask for"]]),
+        h("span", {class: "help"}, "BidPilot then keeps that language for the conversation. You can change it on the Messages page.")),
+      h("p", {class: "callout", style: "margin:4px 0 18px"}, langSummary(ar)));
+  };
+  draw();
+  return box;
+}
+function repliesPanel(data, F, touched) {
+  const RM = {off: ["Off", "BidPilot only tells you about new client messages."],
+    approve: ["Approve first", "Drafts each reply. You send it from Messages or Telegram."],
+    auto: ["Automatic", "Replies by itself after a short pause. Anything that needs your decision waits for you."]};
+  const modes = h("div", {class: "modes", role: "radiogroup", "aria-label": "Reply mode"});
+  const draw = () => modes.replaceChildren(...Object.entries(RM).map(([k, [name, desc]]) =>
+    h("button", {type: "button", role: "radio", class: "mode-opt", "aria-checked": String(data.auto_reply.mode === k),
+      on: {click: () => { data.auto_reply.mode = k; touched(); draw(); }}}, h("b", {}, name), h("span", {}, desc))));
+  draw();
+  return h("section", {class: "panel"}, h("h2", {}, "Replies to clients"),
+    h("p", {class: "lede"}, "Claude writes each reply in the client's language when it's one you choose, the humanizer rewords it, and BidPilot posts it in the Workana chat."),
+    modes,
+    languagesSection(data, touched),
+    F.toggle("auto_reply.humanize", "Reword replies with the humanizer", "Uses your humanizer settings below. If a rewrite changes the language or drops a price or name, Claude's original is used."),
+    h("div", {class: "cols3"},
+      F.num("auto_reply.check_minutes", "Check for new messages every (minutes)", null, {min: 1}),
+      (() => {
+        const lo = h("input", {type: "number", min: 0, value: data.auto_reply.delay_minutes[0], "aria-label": "Shortest wait in minutes", style: "max-width:90px"});
+        const hi = h("input", {type: "number", min: 0, value: data.auto_reply.delay_minutes[1], "aria-label": "Longest wait in minutes", style: "max-width:90px"});
+        lo.addEventListener("input", () => { data.auto_reply.delay_minutes[0] = Number(lo.value); touched(); });
+        hi.addEventListener("input", () => { data.auto_reply.delay_minutes[1] = Number(hi.value); touched(); });
+        return h("div", {class: "field"}, h("span", {class: "label"}, "Wait before replying (minutes)"),
+          h("div", {class: "row"}, lo, h("span", {}, "to"), hi), h("span", {class: "help"}, "A random wait in this range, so replies don't look instant."));
+      })(),
+      F.num("auto_reply.max_per_conversation_per_day", "Automatic replies per conversation per day", "Stops endless back-and-forth, e.g. with a client's auto-responder.", {min: 0})),
+    h("div", {class: "cols"},
+      F.toggle("auto_reply.type_like_person", "Type messages like a person", "Replies, first messages and follow-ups go into Workana's chat a few letters at a time, at your typing speed, with short pauses, instead of all at once."),
+      F.num("auto_reply.typing_wpm", "Typing speed (words a minute)", "About 40 is an average typist, 70 a quick one. At 70, a reply takes from about half a minute to two minutes; a long message is typed faster, so none takes more than about 2½ minutes.", {min: 10, max: 400})),
+    F.text("auto_reply.my_name", "Your name as Workana shows it", "Helps BidPilot tell your messages from the client's."),
+    h("details", {}, h("summary", {style: "cursor:pointer;font-weight:600"}, "Advanced"),
+      h("div", {style: "margin-top:14px"},
+        F.text("auto_reply.conversation_link_pattern", "Conversation link pattern", "A regular expression for conversation links in the Workana inbox. Change it only if Preview replies finds no conversations."),
+        F.toggle("auto_reply.send_with_enter", "Press Enter to send", "Only if Workana's chat has no Send button that BidPilot can find."))),
+    h("p", {class: "guard"}, "Replies never include contact details or links outside Workana, never change your price or deadline, and never accept a contract, payment or a call time. Those messages wait for you in Messages."));
+}
+
+// ------------------------------------------------------------------ Import from Workana
+async function waitForImport(open) {
+  for (let i = 0; i < 150; i++) {          // about 5 minutes: BidPilot may finish the project it's on first
+    await new Promise(r => setTimeout(r, 2000));
+    if (!open()) return null;
+    const r = await api("/api/profile/import").catch(() => null);
+    if (r && r.status && (r.status.state === "done" || r.status.state === "error")) return r;
+  }
+  return {status: {state: "error", error: "This is taking too long. Check the Log page, then try again."}};
+}
+// BidPilot Connector: the extension in this browser. BidPilot opens a Workana tab here with a one-time code in the
+// address, and the connector reads your profile there, or hands BidPilot your Workana login once you confirm.
+const connectorVersion = () => document.documentElement.getAttribute("data-bidpilot-connector");
+// 1.1.0 and later can work for BidPilot in this browser (earlier ones only read your profile or login)
+const connectorCanWork = () => { const [a, b] = (connectorVersion() || "0.0").split(".").map(Number); return a > 1 || (a === 1 && b >= 1); };
+function connectorUpdateHelp() {
+  modal(h("div", {},
+    h("h2", {}, "Update BidPilot Connector"),
+    h("p", {class: "muted"}, `This browser has BidPilot Connector ${connectorVersion()}. Version 1.1.0 or later is needed for BidPilot to work here.`),
+    h("ol", {style: "padding-left:20px;line-height:1.9;margin:12px 0"},
+      h("li", {}, "Go to ", h("code", {}, "chrome://extensions"), " (in Edge, ", h("code", {}, "edge://extensions"), ")."),
+      h("li", {}, "On BidPilot Connector, click the reload button (↻). If you unzipped BidPilot somewhere new, remove it and click ", h("strong", {}, "Load unpacked"), " to choose the new connector folder."),
+      h("li", {}, "Come back here and reload this page.")),
+    h("div", {class: "row end"}, h("button", {class: "btn primary", type: "button", on: {click: () => location.reload()}}, "I've updated it, reload"))));
+}
+async function connectNow() {
+  if (!connectorVersion()) return connectorHelp();
+  if (!connectorCanWork()) return connectorUpdateHelp();
+  try { await connectThisBrowser(); toast("This browser is connected. BidPilot works in it."); poll(); }
+  catch (x) { toast(x.message); }
+}
+// Opening BidPilot in a browser with the connector connects it, when no browser is connected yet
+let autoConnectTried = false;
+async function autoConnect() {
+  if (autoConnectTried || !S || !S.bot || S.bot.browser_where !== "yours" || S.bot.browser_paired) return;
+  if (!connectorVersion() || !connectorCanWork()) return;
+  autoConnectTried = true;
+  try { await connectThisBrowser(); toast("This browser is connected. BidPilot works in it."); poll(); } catch (x) { /* Today offers Connect */ }
+}
+function connectorHelp() {
+  const dir = (S && S.connector_dir) || "the connector folder inside your BidPilot folder";
+  modal(h("div", {},
+    h("h2", {}, "Add BidPilot Connector to this browser"),
+    h("p", {class: "muted"}, "A small extension that lets BidPilot read your Workana profile and use your Workana login from this browser, only when you ask for it here. It only talks to BidPilot on this computer. It works in Chrome, Edge and Brave."),
+    h("ol", {style: "padding-left:20px;line-height:1.9;margin:12px 0"},
+      h("li", {}, "In this browser's address bar, go to ", h("code", {}, "chrome://extensions"), " (in Edge, ", h("code", {}, "edge://extensions"), ")."),
+      h("li", {}, "Turn on ", h("strong", {}, "Developer mode"), "."),
+      h("li", {}, "Click ", h("strong", {}, "Load unpacked"), " and choose this folder: ", h("code", {style: "word-break:break-all"}, dir)),
+      h("li", {}, "Come back here and reload this page.")),
+    h("div", {class: "row end"}, h("button", {class: "btn primary", type: "button", on: {click: () => location.reload()}}, "I've added it, reload"))));
+}
+// Settings → Connect this browser: the page hands the connector a one-time code; the connector trades it with
+// BidPilot for a key of its own (this page never sees the key).
+async function connectThisBrowser() {
+  const r = await api("/api/connector/request", {action: "pair", port: location.port || "80"});
+  const answer = new Promise(resolve => {
+    const done = d => { window.removeEventListener("message", on); clearTimeout(t); resolve(d); };
+    const on = e => { if (e.source === window && e.data && e.data.bidpilot === "paired") done(e.data); };
+    const t = setTimeout(() => done({ok: false, error: "BidPilot Connector didn't answer. Reload this page and try again."}), 15000);
+    window.addEventListener("message", on);
+  });
+  window.postMessage({bidpilot: "pair", code: r.code}, location.origin);
+  const a = await answer;
+  if (!a.ok) throw new ApiError(a.error || "Couldn't connect this browser.", 0, {});
+  for (let i = 0; i < 15; i++) {
+    const st = await api("/api/connector/status").catch(() => null);
+    if (st && st.connected) return st;
+    await sleep(1000);
+  }
+  return api("/api/connector/status");
+}
+function connectorBox() {
+  const box = h("div", {class: "callout", role: "status", style: "margin:4px 0 14px"}, "Checking BidPilot Connector…");
+  const here = !!connectorVersion();
+  const connect = h("button", {class: "btn", type: "button"}, "Connect this browser");
+  connect.addEventListener("click", async () => {
+    if (!connectorVersion()) return connectorHelp();
+    if (!connectorCanWork()) return connectorUpdateHelp();
+    connect.disabled = true;
+    box.firstChild.textContent = "Connecting this browser…";
+    try { draw(await connectThisBrowser()); toast("This browser is connected to BidPilot."); }
+    catch (x) { box.firstChild.textContent = x.message; connect.disabled = false; }
+  });
+  const unpair = h("button", {class: "btn quiet", type: "button"}, "Disconnect");
+  // (a page you disconnected from doesn't connect its browser again by itself)
+  unpair.addEventListener("click", e => act(e.currentTarget, () => { autoConnectTried = true; return api("/api/connector/unpair", {}); }, "Disconnected.")
+    .then(() => api("/api/connector/status")).then(draw).catch(() => {}));
+  const draw = st => {
+    connect.disabled = false;
+    const text = st.connected ? `A browser is connected to BidPilot (BidPilot Connector ${st.version}). BidPilot works there when “Your browser” is chosen above.`
+      : st.paired ? "A browser was connected, but it isn't checking in right now: it may be closed. When it's open, BidPilot Connector checks in by itself within half a minute."
+      : "No browser is connected yet. Connect the one where you're logged in to Workana.";
+    // 1.2.0 types messages like a person; an older connector still works, and puts each message in at once
+    const [va, vb] = String(st.version || "0.0").split(".").map(Number);
+    const old = st.connected && st.version && va === 1 && vb < 2;
+    box.replaceChildren(h("span", {}, text),
+      old ? h("p", {class: "muted small", style: "margin:8px 0 0"}, "This connector puts each message into Workana's chat at once. To have it type like a person, click its reload button (↻) on ",
+        h("code", {}, "chrome://extensions"), " (version 1.2.0 types).") : null,
+      h("div", {class: "row", style: "margin-top:10px"},
+      here ? connect : h("button", {class: "btn", type: "button", on: {click: connectorHelp}}, "Add BidPilot Connector to this browser"),
+      st.paired ? unpair : null));
+  };
+  api("/api/connector/status").then(draw, () => { box.firstChild.textContent = "Couldn't check BidPilot Connector."; });
+  return box;
+}
+async function openForConnector(action, url) {
+  const w = window.open("", "_blank");           // opened at the click, so the browser doesn't block it
+  try {
+    const r = await api("/api/connector/request", {action, url: url || "", port: location.port || "80"});
+    if (w) { w.opener = null; w.location.href = r.open; }
+    return r;
+  } catch (e) { if (w) w.close(); throw e; }
+}
+async function waitForConnector(code, alive, minutes = 15) {
+  const end = Date.now() + minutes * 60000;
+  while (Date.now() < end) {
+    await sleep(1500);
+    if (!alive()) return null;
+    const r = await api(`/api/connector/request/${code}`).catch(() => null);
+    if (r && r.state !== "waiting") return r;
+  }
+  return {state: "expired"};
+}
+function sayIn(note) {
+  return (content, bad) => { note.replaceChildren(content || ""); note.style.color = bad ? "var(--problem)" : ""; };
+}
+function tabNote(text, open) {
+  return h("span", {}, text, " ", h("a", {href: open, target: "_blank", rel: "noopener noreferrer"}, "No tab? Open it"));
+}
+function importFromWorkana() {
+  const has = !!connectorVersion();
+  const onlyYours = !!(S && S.bot && S.bot.browser_where === "yours");
+  const url = h("input", {type: "url", id: "wkurl", placeholder: "https://www.workana.com/freelancer/…", autocomplete: "off"});
+  const note = h("p", {class: "help", role: "status", style: "min-height:1.4em"});
+  const say = sayIn(note);
+  const mine = h("button", {class: `btn${has ? " primary" : ""}`, type: "button"}, "Use this browser");
+  const theirs = h("button", {class: `btn${has ? "" : " primary"}`, type: "button"}, "Use BidPilot's browser");
+  const busy = on => { mine.disabled = theirs.disabled = url.disabled = on; };
+  const alive = () => document.body.contains(box);
+  const finish = async () => {
+    const r = await waitForImport(alive);
+    if (!r) return;
+    if (r.status.state === "done" && r.suggestion) { close(); reviewImport(r.suggestion); }
+    else { say(r.status.error || "That didn't work. Try again.", true); busy(false); }
+  };
+  mine.addEventListener("click", async () => {
+    if (!connectorVersion()) return connectorHelp();
+    busy(true); say("");
+    let req;
+    try { req = await openForConnector("profile", url.value.trim()); }
+    catch (x) { say(x.message, true); return busy(false); }
+    say(tabNote("A Workana tab opened in this browser. BidPilot Connector reads your profile there. If Workana asks you to log in, do it in that tab.", req.open));
+    const got = await waitForConnector(req.code, alive);
+    if (!got) return;
+    if (got.state !== "received") { say(got.state === "expired" ? "That took too long. Try again." : "BidPilot didn't hear from the connector. Try again.", true); return busy(false); }
+    say("Got your profile. Claude is writing the suggestion…");
+    await finish();
+  });
+  theirs.addEventListener("click", async () => {
+    busy(true); say("");
+    try { await api("/api/profile/import", {url: url.value.trim()}); }
+    catch (x) { say(x.message, true); return busy(false); }
+    say("Reading your Workana profile in BidPilot's browser, then Claude writes the suggestion. This takes a minute or two.");
+    await finish();
+  });
+  const box = h("div", {},
+    h("h2", {}, "Import from Workana"),
+    h("p", {class: "muted"}, "Claude updates your profile here with what your Workana profile shows, and lists your portfolio. Nothing changes until you review it."),
+    h("div", {class: "field"}, h("label", {for: "wkurl"}, "Your Workana profile address (optional)"), url,
+      h("span", {class: "help"}, "Leave it empty and BidPilot finds it from your dashboard.")),
