@@ -2398,3 +2398,303 @@ function importFromWorkana() {
     h("p", {class: "muted"}, "Claude updates your profile here with what your Workana profile shows, and lists your portfolio. Nothing changes until you review it."),
     h("div", {class: "field"}, h("label", {for: "wkurl"}, "Your Workana profile address (optional)"), url,
       h("span", {class: "help"}, "Leave it empty and BidPilot finds it from your dashboard.")),
+    has ? h("p", {class: "help"}, "Use this browser: a Workana tab opens here, where you're already logged in, and BidPilot Connector reads your profile from it.")
+      : h("p", {class: "help"}, "To read it in this browser, where you're already logged in to Workana, add BidPilot Connector once. ",
+          h("button", {class: "linklike", type: "button", on: {click: connectorHelp}}, "How to add it")),
+    note,
+    h("div", {class: "row end"}, h("button", {class: "btn quiet", type: "button", on: {click: () => close()}}, "Cancel"),
+      onlyYours ? (mine.classList.add("primary"), mine) : has ? [theirs, mine] : [mine, theirs]));
+  const close = modal(box, {mid: true});
+}
+function fileBase64(f) {
+  return new Promise((resolve, reject) => {
+    const rd = new FileReader();
+    rd.onload = () => resolve(String(rd.result).split(",")[1] || "");
+    rd.onerror = () => reject(new ApiError("Couldn't read the file.", 0, {}));
+    rd.readAsDataURL(f);
+  });
+}
+function importFromResume() {
+  let input = document.getElementById("resumefile");
+  if (input) input.remove();
+  input = h("input", {type: "file", id: "resumefile", hidden: true,
+    accept: ".pdf,.docx,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown"});
+  input.addEventListener("change", async () => {
+    const f = input.files && input.files[0];
+    input.remove();
+    if (!f) return;
+    const note = h("p", {class: "help", role: "status", style: "min-height:1.4em"}, `Sending ${f.name}…`);
+    const say = sayIn(note);
+    const box = h("div", {},
+      h("h2", {}, "Import from a resume"),
+      h("p", {class: "muted"}, "Claude reads your resume and updates your profile here, and lists the projects it describes for your portfolio. Nothing changes until you review it."),
+      note,
+      h("div", {class: "row end"}, h("button", {class: "btn quiet", type: "button", on: {click: () => close()}}, "Close")));
+    const close = modal(box);
+    if (f.size > 10 * 1024 * 1024) return say("The file is too big (10 MB at most).", true);
+    try { await api("/api/profile/resume", {name: f.name, data: await fileBase64(f)}); }
+    catch (x) { return say(x.message, true); }
+    say("Claude is reading your resume and writing the suggestion. This takes a minute or so.");
+    const r = await waitForImport(() => document.body.contains(box));
+    if (!r) return;
+    if (r.status.state === "done" && r.suggestion) { close(); reviewImport(r.suggestion); }
+    else say(r.status.error || "That didn't work. Try again.", true);
+  });
+  document.body.append(input);
+  input.click();
+}
+function reviewImport(sug) {
+  const ta = h("textarea", {id: "imptext", value: sug.text, style: "min-height:40vh;font-size:.95rem", spellcheck: "true"});
+  const items = (sug.portfolio || []).map((it, i) => {
+    const cb = h("input", {type: "checkbox", id: `imp${i}`, checked: !it.exists});
+    return {i, cb, el: h("label", {class: "check-line", for: `imp${i}`}, cb,
+      h("span", {}, h("strong", {}, it.title), it.exists ? h("span", {class: "help"}, " · already in your Portfolio") : null,
+        h("br"), h("span", {class: "help"}, it.description),
+        it.tags ? [h("br"), h("span", {class: "help"}, it.tags)] : null))};
+  });
+  const list = (title, arr, kind) => arr && arr.length ? h("div", {class: `callout${kind ? " " + kind : ""}`}, h("strong", {}, title),
+    h("ul", {style: "margin:6px 0 0;padding-left:18px"}, arr.map(x => h("li", {}, x)))) : null;
+  const save = h("button", {class: "btn primary", type: "button"}, "Save profile");
+  const cv = sug.source === "resume";
+  const where = cv ? "in your resume" : "on your Workana profile";
+  const close = modal(h("div", {},
+    h("h2", {}, cv ? "Your profile, updated from your resume" : "Your profile, updated from Workana"),
+    h("p", {class: "muted"}, `Read from ${cv ? sug.file : sug.url}${sug.owner ? `, ${cv ? "the resume" : "the profile"} of ${sug.owner}` : ""}. Check it and edit anything, then save. Your current profile is kept as a backup (profile.md.bak).`),
+    list(cv ? "Filled in from your resume" : "Filled in from Workana", sug.filled),
+    list("Lines from your profile that this version doesn't have. Put back any you want to keep", sug.removed, "warn"),
+    list(`Still missing (${cv ? "your resume doesn't" : "Workana doesn't"} show these, so add them yourself)`, sug.missing),
+    h("div", {class: "field"}, h("label", {for: "imptext"}, "Your profile"), ta),
+    items.length ? h("div", {class: "field"}, h("span", {class: "label"}, `Portfolio items ${where} (${items.length})`),
+      h("span", {class: "help"}, "Ticked items are added to your Portfolio. You can edit them there later."), items.map(x => x.el))
+      : h("p", {class: "help"}, `No portfolio items were found ${where}.`),
+    h("div", {class: "row end"},
+      h("button", {class: "btn quiet", type: "button", on: {click: e => quietly(act(e.currentTarget, () => api("/api/profile/import/discard", {}), "Suggestion discarded.").then(() => { close(); route(); }))}}, "Discard"),
+      h("button", {class: "btn", type: "button", on: {click: () => close()}}, "Decide later"),
+      save)), {wide: true});
+  save.addEventListener("click", e => quietly(act(e.currentTarget, () => api("/api/profile/import/apply",
+    {text: ta.value, portfolio: items.filter(x => x.cb.checked).map(x => x.i)})).then(r => {
+      close(); dirty = false; route();
+      toast(`Profile saved.${r.added ? ` ${r.added} portfolio item${r.added === 1 ? "" : "s"} added.` : ""}`);
+    })));
+}
+
+// ------------------------------------------------------------------ Profile
+async function pageProfile(main) {
+  const [{text}, imp] = await Promise.all([api("/api/profile"), api("/api/profile/import").catch(() => ({}))]);
+  const waiting = imp && imp.suggestion;
+  const ta = h("textarea", {id: "profile", value: text, style: "min-height:60vh;font-size:.98rem", spellcheck: "true"});
+  const count = h("span", {class: "help"}, `${text.length.toLocaleString()} characters`);
+  const save = h("button", {class: "btn primary", type: "button", disabled: true}, "Save profile");
+  ta.addEventListener("input", () => { dirty = true; save.disabled = false; count.textContent = `${ta.value.length.toLocaleString()} characters`; });
+  save.addEventListener("click", e => act(e.currentTarget, () => api("/api/profile", {text: ta.value}), "Profile saved.").then(() => { dirty = false; save.disabled = true; }));
+  ta.addEventListener("keydown", e => { if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); if (!save.disabled) save.click(); } });
+  const placeholders = (text.match(/<!--/g) || []).length;
+  fill(main, 
+    h("div", {class: "page-head"}, h("div", {}, h("h1", {class: "page-title"}, "Profile"),
+      h("p", {class: "page-sub"}, "Claude only claims what's written here, in every proposal. Be specific: what you built, with which tools, and the results.")),
+      h("div", {class: "row", style: "margin-left:auto"},
+        h("button", {class: "btn", type: "button", on: {click: importFromResume}}, "Import from a resume"),
+        h("button", {class: "btn", type: "button", on: {click: importFromWorkana}}, "Import from Workana"))),
+    waiting ? h("div", {class: "callout"}, `A suggested profile from your ${imp.suggestion.source === "resume" ? "resume" : "Workana profile"} is waiting. `,
+      h("button", {class: "btn small primary", type: "button", on: {click: () => reviewImport(imp.suggestion)}}, "Review it")) : null,
+    placeholders ? h("div", {class: "callout warn"}, `${placeholders} parts are still placeholders (the <!-- … --> notes). Replace them with your own details.`) : null,
+    h("div", {class: "cols", style: "grid-template-columns:minmax(0,2fr) minmax(0,1fr)"},
+      h("div", {}, h("label", {class: "label", for: "profile"}, "Your profile"), h("div", {style: "margin-top:6px"}, ta),
+        h("div", {class: "row", style: "margin-top:10px"}, save, count, h("span", {class: "help"}, "Ctrl+S saves"))),
+      h("aside", {class: "panel", style: "align-self:start"},
+        h("h2", {}, "What helps most"),
+        h("ul", {class: "help", style: "padding-left:18px;margin:8px 0 0;line-height:1.7"},
+          h("li", {}, "Your strongest skills, with years of experience."),
+          h("li", {}, "Two or three projects you're proud of: the problem, what you did, the result."),
+          h("li", {}, "Links you're happy to share: GitHub, portfolio, live demos."),
+          h("li", {}, "Rates and minimum project size, so prices stay realistic."),
+          h("li", {}, "Work you don't want, so Claude skips it."),
+          h("li", {}, "The languages you can work in.")))));
+}
+
+// ------------------------------------------------------------------ Keys & security
+async function pageSecurity(main) {
+  if (!S) S = await api("/api/state");
+  const head = h("div", {class: "page-head"}, h("div", {}, h("h1", {class: "page-title"}, "Keys & security"),
+    h("p", {class: "page-sub"}, "Everything here is stored encrypted on this computer. Viewing or changing it needs a fresh 2FA code.")));
+  if (!S.elevated_for) {
+    const code = h("input", {type: "text", class: "code", id: "elev", inputmode: "numeric", autocomplete: "one-time-code"});
+    const err = h("p", {class: "err", style: "color:var(--problem);font-weight:600;min-height:1.3em"});
+    fill(main, head, h("section", {class: "panel", style: "max-width:560px"},
+      h("h2", {}, "Confirm it's you"),
+      h("p", {class: "lede"}, "Enter the 6-digit code from your authenticator app, or a recovery code. Keys stay unlocked for 5 minutes."),
+      h("form", {on: {submit: async e => {
+        e.preventDefault();
+        try { await api("/api/elevate", {code: code.value}); S = await api("/api/state"); route(); }
+        catch (x) { err.textContent = x.message; code.select(); }
+      }}}, h("div", {class: "field"}, h("label", {for: "elev"}, "2FA code"), code), err, h("button", {class: "btn primary", type: "submit"}, "Unlock keys"))));
+    setTimeout(() => code.focus(), 30);
+    return;
+  }
+  const [{keys}, sec] = await Promise.all([api("/api/keys"), api("/api/security")]);
+  let left = S.elevated_for;
+  const timer = h("span", {});
+  const token = (secToken = {});
+  const tick = () => {
+    if (current !== "security" || secToken !== token) return;
+    left -= 1;
+    if (left <= 0) { S.elevated_for = 0; route(); return; }
+    timer.textContent = `Unlocked for ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+    setTimeout(tick, 1000);
+  };
+  tick();
+
+  const keyRows = h("div", {});
+  const drawKeys = ks => keyRows.replaceChildren(...ks.map(k => {
+    const val = h("span", {class: "val"}, k.masked);
+    const acts = h("span", {class: "acts"});
+    const row = h("div", {class: "keyrow"}, h("span", {class: "name"}, k.label), val, acts);
+    if (k.set) {
+      const show = h("button", {class: "btn small", type: "button"}, "Show");
+      show.addEventListener("click", async () => {
+        if (show.textContent === "Hide") { val.textContent = k.masked; show.textContent = "Show"; return; }
+        const r = await act(show, () => api("/api/keys/reveal", {name: k.name}));
+        val.textContent = r.value; show.textContent = "Hide";
+      });
+      acts.append(show, h("button", {class: "btn small", type: "button", on: {click: async () => {
+        const r = await quietly(api("/api/keys/reveal", {name: k.name}));
+        if (r) navigator.clipboard.writeText(r.value).then(() => toast("Copied."));
+      }}}, "Copy"));
+    }
+    acts.append(h("button", {class: "btn small", type: "button", on: {click: () => editKey(k.name, k.label)}}, k.set ? "Change" : "Add"));
+    if (k.set) acts.append(h("button", {class: "btn small danger", type: "button", on: {click: () => {
+      const close = modal(h("div", {}, h("h2", {}, `Delete ${k.label}?`), h("p", {class: "muted"}, "Features that need it stop working until you add it again."),
+        h("div", {class: "row end"}, h("button", {class: "btn quiet", type: "button", on: {click: () => close()}}, "Cancel"),
+          h("button", {class: "btn primary", type: "button", on: {click: async () => { await act(null, () => api("/api/keys/delete", {name: k.name}), "Deleted."); close(); route(); }}}, "Delete"))));
+    }}}, "Delete"));
+    return row;
+  }));
+  drawKeys(keys);
+  const editKey = (name, label) => {
+    const nameIn = name ? null : h("input", {type: "text", id: "kname", placeholder: "openai_api_key"});
+    const val = h("input", {type: "password", id: "kval", autocomplete: "off", spellcheck: "false"});
+    const err = h("p", {class: "help", style: "color:var(--problem);min-height:1.2em"});
+    let force = false;
+    const close = modal(h("form", {on: {submit: async e => {
+      e.preventDefault();
+      try {
+        await api("/api/keys/set", {name: name || nameIn.value, value: val.value, force});
+        close(); toast("Saved."); route();
+      } catch (x) {
+        err.textContent = x.message;
+        if (x.data && x.data.confirm) { force = true; err.textContent = `${x.message} Press Save again to keep it.`; }
+      }
+    }}},
+      h("h2", {}, name ? (label || name) : "Add a key"),
+      nameIn ? h("div", {class: "field"}, h("label", {for: "kname"}, "Name"), nameIn, h("span", {class: "help"}, "Lowercase letters, digits and _.")) : null,
+      h("div", {class: "field"}, h("label", {for: "kval"}, "Value"), val, h("span", {class: "help"}, "Typing is hidden.")), err,
+      h("div", {class: "row end"}, h("button", {class: "btn quiet", type: "button", on: {click: () => close()}}, "Cancel"),
+        h("button", {class: "btn primary", type: "submit"}, "Save"))));
+  };
+
+  // password
+  const cur = h("input", {type: "password", id: "pcur", autocomplete: "current-password"});
+  const n1 = h("input", {type: "password", id: "pn1", autocomplete: "new-password"});
+  const n2 = h("input", {type: "password", id: "pn2", autocomplete: "new-password"});
+  const pwForm = h("form", {on: {submit: async e => {
+    e.preventDefault();
+    if (n1.value !== n2.value) return toast("The new passwords don't match.", "error");
+    await act(e.submitter, () => api("/api/security/password", {current: cur.value, new: n1.value}), "Master password changed.");
+    pwForm.reset();
+  }}}, h("div", {class: "cols3"},
+    h("div", {class: "field"}, h("label", {for: "pcur"}, "Current password"), cur),
+    h("div", {class: "field"}, h("label", {for: "pn1"}, "New password"), n1),
+    h("div", {class: "field"}, h("label", {for: "pn2"}, "New password again"), n2)),
+    h("button", {class: "btn", type: "submit"}, "Change password"));
+
+  // devices
+  const devRows = h("div", {class: "list-rows"}, sec.devices.length ? sec.devices.map(d => h("div", {},
+    h("span", {class: "name"}, d.name, d.this ? h("span", {class: "chip", style: "margin-left:8px"}, "This computer") : null),
+    h("span", {class: "muted small"}, `Added ${d.added.slice(0, 10)}, last used ${ago(d.last_used)}`), h("span", {class: "spacer"}),
+    h("button", {class: "btn small danger", type: "button", on: {click: e => act(e.currentTarget, () => api("/api/security/devices/remove", {id: d.id}), "Removed. That computer needs a 2FA code next time.").then(() => route())}}, "Remove")))
+    : h("p", {class: "muted"}, "No trusted computers. Every start needs a 2FA code."));
+
+  const reqSw = h("button", {type: "button", class: "switch", role: "switch", "aria-checked": String(sec.require_2fa_every_start), "aria-label": "Ask for a 2FA code on every start"});
+  reqSw.addEventListener("click", async () => {
+    const on = reqSw.getAttribute("aria-checked") !== "true";
+    await act(reqSw, () => api("/api/security/setting", {require_2fa_every_start: on}), on ? "2FA is now asked on every start." : "2FA is now asked only on new computers.");
+    reqSw.setAttribute("aria-checked", String(on));
+  });
+
+  const newCodes = async btn => {
+    const r = await act(btn, () => api("/api/security/recovery", {}));
+    const text = r.recovery_codes.join("\n");
+    const close = modal(h("div", {}, h("h2", {}, "New recovery codes"),
+      h("p", {class: "muted"}, "The old codes stopped working. Save these now: they won't be shown again."),
+      h("div", {class: "codes"}, r.recovery_codes.map(c => h("span", {}, c))),
+      h("div", {class: "row end"},
+        h("button", {class: "btn", type: "button", on: {click: () => navigator.clipboard.writeText(text).then(() => toast("Codes copied."))}}, "Copy"),
+        h("button", {class: "btn", type: "button", on: {click: () => download("bidpilot-recovery-codes.txt", text)}}, "Download"),
+        h("button", {class: "btn primary", type: "button", on: {click: () => { close(); route(); }}}, "I've saved them"))));
+  };
+  const moveTotp = async btn => {
+    const r = await act(btn, () => api("/api/security/2fa/begin", {}));
+    const c = h("input", {type: "text", class: "code", inputmode: "numeric", autocomplete: "one-time-code", id: "newcode"});
+    const err = h("p", {class: "help", style: "color:var(--problem);min-height:1.2em"});
+    const close = modal(h("form", {on: {submit: async e => {
+      e.preventDefault();
+      try { await api("/api/security/2fa/finish", {code: c.value}); close(); toast("2FA moved. The old authenticator no longer works."); }
+      catch (x) { err.textContent = x.message; }
+    }}}, h("h2", {}, "Move 2FA to a new phone"),
+      h("p", {class: "muted"}, "Scan this with the new authenticator app. The old one stops working once you confirm."),
+      h("img", {class: "qr", src: r.qr, alt: "QR code for the new authenticator"}),
+      h("p", {}, h("span", {class: "key-text"}, r.key)),
+      h("div", {class: "field"}, h("label", {for: "newcode"}, "Code from the new app"), c), err,
+      h("div", {class: "row end"}, h("button", {class: "btn quiet", type: "button", on: {click: () => close()}}, "Cancel"),
+        h("button", {class: "btn primary", type: "submit"}, "Confirm"))));
+  };
+
+  fill(main, head,
+    h("div", {class: "callout good row"}, h("span", {}, timer), h("span", {class: "spacer"}),
+      h("button", {class: "btn small", type: "button", on: {click: async () => { await quietly(api("/api/unelevate", {})); S.elevated_for = 0; route(); }}}, "Lock keys now")),
+    h("section", {class: "panel"}, h("h2", {}, "Keys and tokens"),
+      h("p", {class: "lede"}, "BidPilot uses these to talk to Claude, Telegram and your humanizer. They're decrypted only in memory while it runs."),
+      keyRows, h("div", {style: "margin-top:12px"}, h("button", {class: "btn", type: "button", on: {click: () => editKey(null)}}, "Add another key"))),
+    h("section", {class: "panel"}, h("h2", {}, "Master password"),
+      h("p", {class: "lede"}, "Changing it re-encrypts the vault key. A running bot keeps working."), pwForm),
+    h("section", {class: "panel"}, h("h2", {}, "Two-factor authentication"),
+      h("div", {class: "toggle-row"}, reqSw, h("div", {}, h("span", {class: "label"}, "Ask for a 2FA code on every start"),
+        h("span", {class: "help"}, "When off, trusted computers need only the password. Keys always need a code."))),
+      h("div", {class: "list-rows"},
+        h("div", {}, h("span", {class: "name"}, "Authenticator app"), h("span", {class: "muted small"}, "Lost or replaced your phone? Move 2FA to the new one."), h("span", {class: "spacer"}),
+          h("button", {class: "btn small", type: "button", on: {click: e => moveTotp(e.currentTarget)}}, "Move to a new phone")),
+        h("div", {}, h("span", {class: "name"}, "Recovery codes"), h("span", {class: `small ${sec.recovery_left < 3 ? "" : "muted"}`, style: sec.recovery_left < 3 ? "color:var(--signal-ink)" : ""}, `${sec.recovery_left} of 8 left`), h("span", {class: "spacer"}),
+          h("button", {class: "btn small", type: "button", on: {click: e => newCodes(e.currentTarget)}}, "Create new codes")))),
+    h("section", {class: "panel"}, h("h2", {}, "Trusted computers"),
+      h("p", {class: "lede"}, "These open BidPilot with just the password. Remove any you no longer use."),
+      devRows,
+      sec.this_trusted ? null : h("div", {style: "margin-top:12px"}, h("button", {class: "btn", type: "button", on: {click: e => act(e.currentTarget, () => api("/api/security/trust", {}), "This computer is trusted.").then(() => route())}}, "Trust this computer"))),
+    h("section", {class: "panel"}, h("h2", {}, "Logins BidPilot keeps"),
+      h("div", {class: "list-rows"},
+        h("div", {}, h("span", {class: "name"}, "Workana"), h("span", {class: "muted small"}, sec.workana_session_saved ? "Saved, encrypted" : "Not saved"), h("span", {class: "spacer"}),
+          sec.workana_session_saved ? h("button", {class: "btn small danger", type: "button", on: {click: e => act(e.currentTarget, () => api("/api/workana/logout", {}), "Workana login deleted.").then(() => setTimeout(route, 800))}}, "Log out") :
+            h("button", {class: "btn small", type: "button", on: {click: workanaLogin}}, "Log in")),
+        h("div", {}, h("span", {class: "name"}, "Telegram account"), h("span", {class: "muted small"}, sec.telegram_logged_in ? "Connected, encrypted" : "Not connected"), h("span", {class: "spacer"}),
+          sec.telegram_logged_in ? h("button", {class: "btn small danger", type: "button", on: {click: e => act(e.currentTarget, () => api("/api/telegram/logout", {}), "Telegram disconnected.").then(() => route())}}, "Disconnect") :
+            h("a", {class: "btn small", href: "#/sources"}, "Connect")))));
+}
+
+// ------------------------------------------------------------------ Results
+const svgEl = (tag, attrs = {}, text) => {
+  const el = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) if (v !== null && v !== undefined) el.setAttribute(k, v);
+  if (text !== undefined) el.textContent = text;
+  return el;
+};
+const OUTCOMES = [["hired", "Hired", "--v-hired"], ["answered", "Answered, not hired", "--v-ans"], ["none", "No answer yet", "--v-none"]];
+const weekName = w => new Date(w + "T00:00").toLocaleDateString([], {month: "short", day: "numeric"});
+function niceStep(max) {
+  const raw = Math.max(1, max / 4), mag = Math.pow(10, Math.floor(Math.log10(raw))), n = raw / mag;
+  return Math.max(1, (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * mag);
+}
+function topRounded(x, y, w, hgt, r) {  // a column segment with rounded data-end, square at the bottom
+  r = Math.min(r, hgt, w / 2);
+  return `M${x},${y + hgt}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + hgt}Z`;
+}
+function weeksChart(weeks) {
+  const box = h("div", {class: "chartbox"});
