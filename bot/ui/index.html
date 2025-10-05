@@ -2698,3 +2698,285 @@ function topRounded(x, y, w, hgt, r) {  // a column segment with rounded data-en
 }
 function weeksChart(weeks) {
   const box = h("div", {class: "chartbox"});
+  const tip = h("div", {class: "vtip", hidden: true, "aria-hidden": "true"});
+  const draw = () => {
+    const W = Math.max(300, Math.round(box.clientWidth || 700)), H = 240;
+    const padL = 36, padR = 6, padT = 14, padB = 30;
+    const max = Math.max(1, ...weeks.map(w => w.sent));
+    const step = niceStep(max), top = Math.ceil(max / step) * step;
+    const iw = W - padL - padR, ih = H - padT - padB, band = iw / weeks.length;
+    const bw = Math.max(3, Math.min(24, band - 6));
+    const y = v => padT + ih - (v / top) * ih;
+    const svg = svgEl("svg", {width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: "group", "aria-label": "Proposals per week, split by what happened"});
+    for (let v = 0; v <= top; v += step) {
+      svg.append(svgEl("line", {x1: padL, x2: W - padR, y1: y(v) + .5, y2: y(v) + .5, class: v === 0 ? "axis" : "grid"}));
+      svg.append(svgEl("text", {x: padL - 8, y: y(v) + 4, "text-anchor": "end"}, v >= 10000 ? `${v / 1000}K` : v.toLocaleString()));
+    }
+    const every = Math.ceil(weeks.length / Math.max(2, Math.floor(iw / 64)));
+    const cols = [];
+    weeks.forEach((w, i) => {
+      const x0 = padL + band * i, cx = x0 + band / 2, bx = cx - bw / 2;
+      const parts = {hired: w.hired, answered: w.replied - w.hired, none: w.sent - w.replied};
+      const label = `Week of ${weekName(w.week)}: ${w.sent} sent, ${w.replied} answered, ${w.hired} hired`;
+      const g = svgEl("g", {class: "col", tabindex: i === weeks.length - 1 ? 0 : -1, role: "img", "aria-label": label});
+      g.append(svgEl("rect", {class: "hit", x: x0, y: padT, width: band, height: ih, rx: 4}));
+      let base = y(0);
+      const order = ["hired", "answered", "none"].filter(k => parts[k] > 0);
+      order.forEach((k, j) => {
+        let hgt = (parts[k] / top) * ih - (j > 0 ? 2 : 0);   // 2px surface gap between segments
+        if (hgt < 1) return;
+        const yy = base - hgt - (j > 0 ? 2 : 0);
+        const color = `var(${OUTCOMES.find(o => o[0] === k)[2]})`;
+        g.append(j === order.length - 1 ? svgEl("path", {d: topRounded(bx, yy, bw, hgt, 4), fill: color})
+          : svgEl("rect", {x: bx, y: yy, width: bw, height: hgt, fill: color}));
+        base = yy;
+      });
+      if (i % every === 0 || i === weeks.length - 1 && (weeks.length - 1) % every > every / 2) {
+        svg.append(svgEl("text", {x: cx, y: H - 9, "text-anchor": "middle"}, weekName(w.week)));
+      }
+      const show = () => {
+        const sx = box.clientWidth / W;
+        fill(tip, h("div", {class: "wk"}, `Week of ${weekName(w.week)}`),
+          h("div", {}, h("span", {class: "k", style: "background:var(--ink-2);opacity:.5"}), h("b", {}, w.sent), "sent"),
+          OUTCOMES.map(([k, name, v]) => h("div", {}, h("span", {class: "k", style: `background:var(${v})`}), h("b", {}, parts[k]), name)));
+        tip.style.left = `${cx * sx}px`;
+        tip.style.top = `${y(w.sent)}px`;
+        tip.hidden = false;
+      };
+      g.addEventListener("pointerenter", show);
+      g.addEventListener("focus", show);
+      g.addEventListener("pointerleave", () => { tip.hidden = true; });
+      g.addEventListener("blur", () => { tip.hidden = true; });
+      g.addEventListener("keydown", e => {
+        const d = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
+        const next = cols[i + d];
+        if (d && next) { e.preventDefault(); g.setAttribute("tabindex", -1); next.setAttribute("tabindex", 0); next.focus(); }
+      });
+      cols.push(g);
+      svg.append(g);
+    });
+    box.replaceChildren(svg, tip);
+  };
+  new ResizeObserver(() => { if (box.isConnected) draw(); }).observe(box);
+  const table = h("details", {class: "tableview"}, h("summary", {}, "Show as a table"),
+    h("table", {class: "vt"}, h("thead", {}, h("tr", {}, h("th", {}, "Week of"), h("th", {}, "Sent"), h("th", {}, "Answered"), h("th", {}, "Hired"))),
+      h("tbody", {}, weeks.slice().reverse().map(w => h("tr", {}, h("td", {}, weekName(w.week)), h("td", {}, w.sent), h("td", {}, w.replied), h("td", {}, w.hired))))));
+  return h("div", {},
+    h("div", {class: "vlegend"}, OUTCOMES.map(([, name, v]) => h("span", {}, h("i", {style: `background:var(${v})`}), name))),
+    box, table);
+}
+const ORDERS = {speed: ["Under 15 min", "15-60 min", "1-6 h", "Over 6 h"], price: ["Low end of budget", "Middle of budget", "High end of budget"]};
+function meterList(g) {
+  let items = g.items.slice();
+  if (ORDERS[g.dimension]) items.sort((a, b) => ORDERS[g.dimension].indexOf(a.key) - ORDERS[g.dimension].indexOf(b.key));
+  else items.sort((a, b) => (b.enough - a.enough) || (b.reply_rate - a.reply_rate) || (b.sent - a.sent));
+  return h("div", {class: "meters", role: "list"}, items.map(i => {
+    const name = g.dimension === "language" ? lname(i.key) : i.key;
+    return h("div", {class: `mrow${i.enough ? "" : " thin"}`, role: "listitem",
+        "aria-label": `${name}: ${i.reply_rate}% answered, ${i.replied} of ${i.sent}${i.hired ? `, ${i.hired} hired` : ""}${i.enough ? "" : ", too few to judge"}`},
+      h("span", {class: "nm", title: name}, name),
+      h("span", {class: "mbar", "aria-hidden": "true"}, h("i", {style: `width:${i.reply_rate}%`})),
+      h("span", {class: "fig", "aria-hidden": "true"}, h("b", {}, `${i.reply_rate}%`), h("span", {}, `  ${i.replied} of ${i.sent}${i.hired ? `, ${i.hired} hired` : ""}`)));
+  }));
+}
+function resultsBody(r) {
+  const t = r.total;
+  const out = [];
+  if (!r.tracking) out.push(h("div", {class: "callout warn"}, "BidPilot counts answers by reading your Workana messages, and Replies to clients is off. Turn it on in Settings (Approve first is fine) so this page can count answers."));
+  if (!t.sent) {
+    out.push(h("div", {class: "panel"}, h("p", {class: "empty"}, `No proposals sent in the last ${r.days} days. Results show up here once BidPilot has sent some.`)));
+    return out;
+  }
+  const pct = x => (x === null || x === undefined ? "–" : `${x}%`);
+  const kpi = (l, v, sub) => h("div", {class: "kpi"}, h("div", {class: "l"}, l), h("div", {class: "v"}, v), sub ? h("div", {class: "s"}, sub) : null);
+  out.push(h("div", {class: "kpis"},
+    kpi("Proposals sent", t.sent.toLocaleString(), `in the last ${r.days} days`),
+    kpi("Got an answer", pct(t.reply_rate), `${t.replied} of ${t.sent} proposals`),
+    kpi("Got you hired", pct(t.hire_rate), `${t.hired} of ${t.sent} proposals`)));
+  if (r.insights.length) out.push(h("section", {class: "panel"}, h("h2", {}, "What stands out"), h("ul", {class: "insights"}, r.insights.map(x => h("li", {}, x)))));
+  out.push(h("section", {class: "panel viz"}, h("h2", {}, "Week by week"),
+    h("p", {class: "lede"}, "Each column is a week of proposals, split by what happened to them. Point at a column for its numbers."),
+    weeksChart(r.weeks)));
+  const groups = r.groups.filter(g => g.items.length);
+  out.push(h("div", {class: "groups viz"}, groups.map(g => h("section", {class: "panel"}, h("h2", {}, g.label),
+    h("p", {class: "lede", style: "margin-bottom:8px"}, "Share of proposals that got an answer."), meterList(g)))));
+  out.push(h("p", {class: "help", style: "margin-top:14px"}, "A share needs about 5 proposals to mean much; smaller groups are gray. Proposals from the last few days may still get answers. Freelancer.com counts hires (awards) only."));
+  return out;
+}
+async function pageResults(main) {
+  let days = Number(params().get("days")) || 90;
+  const RANGES = [[30, "Last 30 days"], [90, "Last 90 days"], [180, "Last 6 months"], [365, "Last year"]];
+  const range = h("div", {class: "tabs", role: "radiogroup", "aria-label": "Time range"});
+  const body = h("div", {}, h("p", {class: "loading"}, "Loading…"));
+  const load = async () => {
+    body.classList.add("refetch");   // keep the last render visible while the new one loads
+    try { fill(body, resultsBody(await api(`/api/results?days=${days}`))); }
+    finally { body.classList.remove("refetch"); }
+  };
+  const drawRange = () => range.replaceChildren(...RANGES.map(([d, l]) => h("button", {type: "button", role: "radio", "aria-checked": String(d === days),
+    on: {click: () => { if (d === days) return; days = d; history.replaceState(null, "", `#/results?days=${d}`); lastHash = location.hash; drawRange(); load(); }}}, l)));
+  drawRange();
+  fill(main,
+    h("div", {class: "page-head"}, h("div", {}, h("h1", {class: "page-title"}, "Results"),
+      h("p", {class: "page-sub"}, "What happened to the proposals BidPilot sent: which got an answer and which got you hired. Claude also learns from the ones that worked."))),
+    h("div", {class: "row", style: "margin-bottom:16px"}, range),
+    body);
+  await load();
+}
+
+// ------------------------------------------------------------------ Won projects
+async function pageWins(main) {
+  const {wins} = await api("/api/wins");
+  const head = h("div", {class: "page-head"}, h("div", {}, h("h1", {class: "page-title"}, "Won projects"),
+    h("p", {class: "page-sub"}, "Projects you were hired for. BidPilot plans the work, drafts your first message for your approval and reminds you on Telegram before deadlines.")));
+  if (!wins.length) {
+    fill(main, head, h("div", {class: "panel"}, h("p", {class: "empty"},
+      "No won projects yet. When a client hires you, BidPilot notices it in your Workana messages (or a Freelancer.com award) and plans it here. You can also open a sent proposal in Projects and choose “I was hired for this”.")));
+    return;
+  }
+  const active = wins.filter(w => w.status === "active"), closed = wins.filter(w => w.status !== "active");
+  fill(main, head,
+    active.length ? h("div", {class: "wins"}, active.map(winCard)) : h("div", {class: "panel"}, h("p", {class: "empty"}, "Nothing in progress.")),
+    closed.length ? [h("h2", {class: "sec-title", style: "margin:28px 0 10px"}, "Delivered and closed"), h("div", {class: "wins"}, closed.map(winCard))] : null);
+}
+function winCard(w0) {
+  let w = w0;
+  const el = h("article", {});
+  const save = async (patch, msg) => {
+    try { w = (await api(`/api/wins/${w.id}`, patch)).win; draw(); if (msg) toast(msg); }
+    catch (e) { toast(e.message, "error"); draw(); }
+  };
+  const ticks = (key, items, textOf, extra) => h("div", {class: "ticks"}, items.map((it, i) => {
+    const cb = h("input", {type: "checkbox", checked: !!it.done, "aria-label": textOf(it)});
+    cb.addEventListener("change", () => { const next = items.map((x, j) => (j === i ? {...x, done: cb.checked} : x)); save({[key]: next}); });
+    return h("label", {class: `tickrow${it.done ? " done" : ""}`}, cb, h("span", {class: "t"}, textOf(it)), extra ? extra(it, i) : null);
+  }));
+  const draw = () => {
+    const done = (w.checklist || []).filter(c => c.done).length, total = (w.checklist || []).length;
+    const pct = total ? Math.round(100 * done / total) : 0;
+    const dl = w.days_left;
+    const dueCls = w.status !== "active" ? "" : dl !== null && dl < 0 ? "problem" : dl !== null && dl <= 1 ? "wait" : "";
+    const deadline = h("input", {type: "date", value: w.deadline || "", "aria-label": "Deadline"});
+    deadline.addEventListener("change", () => deadline.value && save({deadline: deadline.value}, "Deadline changed. Reminders follow the new date."));
+    const add = h("input", {type: "text", placeholder: "Add a step and press Enter", "aria-label": "Add a step"});
+    add.addEventListener("keydown", e => {
+      if (e.key === "Enter" && add.value.trim()) { e.preventDefault(); save({checklist: [...(w.checklist || []), {text: add.value.trim(), done: false}]}); }
+    });
+    const notes = h("textarea", {value: w.notes || "", "aria-label": "Notes", placeholder: "Access details to ask for, decisions, links…"});
+    notes.addEventListener("change", () => save({notes: notes.value}, "Notes saved."));
+    const kick = w.kickoff ? (w.platform === "workana" && w.conv_url
+      ? h("p", {class: "help"}, "Your first message to the client waits in ", h("a", {href: "#/messages"}, "Messages"), " for your approval.")
+      : h("div", {}, h("h3", {}, "First message for the client"), h("pre", {class: "pre"}, w.kickoff),
+          h("div", {class: "row", style: "margin-top:8px"}, h("button", {class: "btn small", type: "button", on: {click: () => navigator.clipboard.writeText(w.kickoff).then(() => toast("Copied."))}}, "Copy"),
+            h("span", {class: "help"}, `Send it on ${w.site}.`)))) : null;
+    el.className = `win st-${w.status}`;
+    fill(el,
+      h("header", {},
+        h("h2", {}, w.title),
+        w.status === "active" ? h("span", {class: `chip ${dueCls}`}, dueText(dl)[0].toUpperCase() + dueText(dl).slice(1))
+          : h("span", {class: "chip"}, w.status === "delivered" ? "Delivered" : "Cancelled"),
+        h("span", {class: "sitetag"}, w.site),
+        h("span", {class: "who"}, [w.client, `hired ${dayName(w.hired_at)}`, w.price].filter(Boolean).join(", "))),
+      h("div", {class: "wfacts"},
+        h("label", {class: "row small"}, h("span", {class: "muted"}, "Deadline"), deadline),
+        total ? h("span", {class: "row small"}, h("span", {class: "meter", role: "img", "aria-label": `${done} of ${total} steps done`}, h("i", {style: `width:${pct}%`})),
+          h("span", {class: "muted"}, `${done} of ${total} ${total === 1 ? "step" : "steps"} done`)) : null),
+      h("div", {class: "wgrid"},
+        h("div", {},
+          h("h3", {}, "Checklist"),
+          total ? ticks("checklist", w.checklist, it => it.text, (it, i) => h("button", {class: "x", type: "button", "aria-label": `Remove ${it.text}`,
+            on: {click: e => { e.preventDefault(); save({checklist: w.checklist.filter((_, j) => j !== i)}); }}}, "×")) : null,
+          h("div", {class: "addrow"}, add)),
+        h("div", {},
+          (w.milestones || []).length ? [h("h3", {}, "Milestones"),
+            ticks("milestones", w.milestones, m => m.title, m => h("span", {class: "due"},
+              new Date(m.due + "T00:00").toLocaleDateString([], {weekday: "short", month: "short", day: "numeric"})))] : null,
+          h("h3", {}, "Notes"), notes)),
+      kick,
+      h("div", {class: "send-row"},
+        w.status === "active"
+          ? [h("button", {class: "btn primary", type: "button", on: {click: () => save({status: "delivered"}, "Marked as delivered. Reminders stop.")}}, "Mark as delivered"),
+             h("button", {class: "btn", type: "button", on: {click: () => save({status: "cancelled"}, "Marked as cancelled. Reminders stop.")}}, "Mark as cancelled")]
+          : h("button", {class: "btn", type: "button", on: {click: () => save({status: "active"}, "Back in progress.")}}, "Back in progress"),
+        h("span", {class: "spacer"}),
+        w.url ? h("a", {class: "btn", href: w.url, target: "_blank", rel: "noopener noreferrer"}, icon("external"), "Project") : null,
+        w.conv_url ? h("a", {class: "btn", href: w.conv_url, target: "_blank", rel: "noopener noreferrer"}, icon("external"), "Conversation") : null));
+  };
+  draw();
+  return el;
+}
+
+// ------------------------------------------------------------------ Portfolio
+async function pagePortfolio(main) {
+  let {items, include_links: links} = await api("/api/portfolio");
+  const list = h("div", {class: "pitems"});
+  const draw = () => fill(list, items.length ? items.map(card) : h("div", {class: "panel"}, h("p", {class: "empty"},
+    "No portfolio items yet. Add your best work: for each project, Claude picks the one or two items that fit and mentions them in the proposal.")));
+  const card = it => h("article", {class: "pitem"},
+    h("div", {}, h("h3", {}, it.title), h("p", {}, it.description),
+      h("div", {class: "meta"}, it.tags ? h("span", {}, it.tags) : null, it.link ? h("a", {href: it.link, target: "_blank", rel: "noopener noreferrer"}, it.link) : null)),
+    h("div", {class: "row"},
+      h("button", {class: "btn small", type: "button", on: {click: () => edit(it)}}, "Edit"),
+      h("button", {class: "btn small danger", type: "button", on: {click: e => act(e.currentTarget, async () => { items = (await api(`/api/portfolio/${it.id}/delete`, {})).items; draw(); }, "Deleted.")}}, "Delete")));
+  const edit = it => {
+    const t = h("input", {type: "text", id: "pt", value: it.title || "", maxlength: 120});
+    const d = h("textarea", {id: "pd", value: it.description || "", style: "min-height:120px"});
+    const l = h("input", {type: "url", id: "pl", value: it.link || "", placeholder: "https://…"});
+    const g = h("input", {type: "text", id: "pg", value: it.tags || "", placeholder: "python, rag, azure"});
+    const close = modal(h("form", {on: {submit: async e => {
+      e.preventDefault();
+      try { items = (await api("/api/portfolio", {id: it.id, title: t.value, description: d.value, link: l.value, tags: g.value})).items; close(); draw(); toast("Saved."); }
+      catch (x) { toast(x.message, "error"); }
+    }}},
+      h("h2", {}, it.id ? "Edit portfolio item" : "Add a portfolio item"),
+      h("div", {class: "field"}, h("label", {for: "pt"}, "Title"), t),
+      h("div", {class: "field"}, h("label", {for: "pd"}, "What you did and the result"), d, h("span", {class: "help"}, "Two or three sentences, with numbers if you have them. Claude only uses what you write here.")),
+      h("div", {class: "field"}, h("label", {for: "pg"}, "Tags"), g, h("span", {class: "help"}, "Technologies and kinds of work, separated by commas.")),
+      h("div", {class: "field"}, h("label", {for: "pl"}, "Link (optional)"), l, h("span", {class: "help"}, "Only added to proposals if you allow links on this page.")),
+      h("div", {class: "row end"}, h("button", {class: "btn quiet", type: "button", on: {click: () => close()}}, "Cancel"), h("button", {class: "btn primary", type: "submit"}, "Save"))));
+  };
+  const sw = h("button", {type: "button", class: "switch", role: "switch", "aria-checked": String(!!links), "aria-label": "Allow links in proposals"});
+  sw.addEventListener("click", async () => {
+    try { await api("/api/settings", {settings: {portfolio: {include_links: !links}}}); links = !links; sw.setAttribute("aria-checked", String(links)); toast(links ? "Links allowed in proposals." : "No links in proposals."); }
+    catch (e) { toast(e.message, "error"); }
+  });
+  fill(main,
+    h("div", {class: "page-head"}, h("div", {}, h("h1", {class: "page-title"}, "Portfolio"),
+      h("p", {class: "page-sub"}, "Work you can point to. For each project, Claude picks the one or two items that fit best and mentions them briefly in the proposal."))),
+    h("section", {class: "panel"},
+      h("div", {class: "toggle-row", style: "margin:0"}, sw, h("div", {}, h("span", {class: "label"}, "Allow links in proposals"),
+        h("span", {class: "help"}, "Off by default: Workana forbids contact details and outside links, and a link can get a proposal flagged. Your profile on the site is the safe place for links.")))),
+    h("div", {class: "row", style: "margin:0 0 12px"}, h("button", {class: "btn primary", type: "button", on: {click: () => edit({})}}, "Add an item"),
+      h("button", {class: "btn", type: "button", on: {click: importFromWorkana}}, "Import from Workana"),
+      h("button", {class: "btn", type: "button", on: {click: importFromResume}}, "Import from a resume")),
+    list);
+  draw();
+}
+
+// ------------------------------------------------------------------ Log
+async function pageLog(main) {
+  const pre = h("pre", {class: "log", "aria-live": "off"});
+  let stick = true;
+  pre.addEventListener("scroll", () => { stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30; });
+  fill(main, h("div", {class: "page-head"}, h("div", {}, h("h1", {class: "page-title"}, "Log"),
+    h("p", {class: "page-sub"}, "Technical details of what BidPilot is doing, for troubleshooting. The Today page shows the same story in plain words."))), pre);
+  const token = (logToken = {});
+  const load = async () => {
+    if (current !== "log" || logToken !== token) return;
+    try {
+      const {lines} = await api("/api/logs");
+      pre.textContent = lines.length ? lines.join("\n") : "Nothing logged yet.";
+      if (stick) pre.scrollTop = pre.scrollHeight;
+    } catch (e) { return; }
+    setTimeout(load, 3000);
+  };
+  load();
+}
+
+const PAGES = {today: pageToday, review: pageReview, messages: pageMessages, projects: pageProjects, wins: pageWins, results: pageResults,
+  sources: pageSources, settings: pageSettings, profile: pageProfile, portfolio: pagePortfolio, security: pageSecurity, log: pageLog};
+boot();
+})();
+</script>
+</body>
+</html>
