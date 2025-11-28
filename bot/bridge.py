@@ -198,3 +198,153 @@ class YourBrowser:
         """Between jobs: BidPilot's tab in your browser closes."""
         if self._open:
             self.close()
+
+    def session_state(self):
+        return None           # your browser keeps its own login
+
+    def close(self):
+        self._open = False
+        try:
+            if self.bridge.connected():
+                self.bridge.call("close", {}, timeout=10, wait_connect=0)
+        except Exception:
+            pass
+
+    def is_logged_in(self, inbox_url):
+        try:
+            self.goto(inbox_url)
+            return True
+        except NotLoggedIn:
+            return False
+
+    # ---------- navigation ----------
+    def site_name(self):
+        host = urlsplit(self.page.url).hostname or ""
+        return next((s.name for s in SITES.values() if host.endswith(s.host)), "The site")
+
+    def page_check(self, unreadable=None):
+        for _ in range(3):
+            try:
+                return safety_check(self._run("signals") or {})
+            except BrowserAway:
+                raise
+            except Exception:
+                time.sleep(0.7)
+        return unreadable
+
+    def goto(self, url):
+        self._op("goto", timeout=100, url=url)
+        self._open = True
+        watch = getattr(self.cfg, "safety", {}).get("auto_pause", True)
+        found = self.page_check() if watch else None
+        if found and found[0] == "captcha":
+            # Cloudflare's check often passes by itself after a few seconds: it gets that chance before you're asked
+            end = time.time() + CHECK_CLEARS_IN
+            while found and found[0] == "captcha" and time.time() < end:
+                time.sleep(1.5)
+                found = self.page_check(unreadable=found)
+            if not found:
+                try:
+                    self._op("run", timeout=20, fn="quiet", arg={"ms": 800, "max": 8000})
+                except Exception:
+                    pass
+                found = self.page_check()
+        else:
+            pause(0.8, 2.0)
+        if "/login" in self.page.url or "/signin" in self.page.url or "/entrar" in self.page.url:
+            raise NotLoggedIn(f"{self.site_name()} asked to log in, in your browser. Log in there.")
+        if found:
+            raise AttentionNeeded(found[0], f"{self.site_name()} shows {found[1]}", self.page.url)
+
+    def text(self, limit=15000):
+        return re.sub(r"\n{3,}", "\n\n", self._run("text") or "")[:limit]
+
+    def body_text(self, limit=60000):
+        return re.sub(r"\n{3,}", "\n\n", self._run("bodyText") or "")[:limit]
+
+    def profile_links(self):
+        return self._run("profileLinks") or []
+
+    def outside_links(self):
+        return self._run("outsideLinks") or []
+
+    def screenshot(self, name):
+        return None           # pictures come from BidPilot's own browser only
+
+    # ---------- pages ----------
+    def list_projects(self, search_url, site=WORKANA):
+        self.goto(search_url)
+        out, seen = [], set()
+        for h in self._run("hrefs") or []:
+            j = path_matches(site, h or "", self.page.url)
+            if j and j[0] not in seen:
+                seen.add(j[0])
+                out.append(j)
+        return out
+
+    def read_project(self, url, site=WORKANA):
+        self.goto(url)
+        bid = None
+        for h in self._run("hrefs") or []:
+            if h and site.bid_link_hint and site.bid_link_hint in h:
+                bid = urljoin(self.page.url, h)
+                break
+        if not bid:
+            c = self._run("bidControl", list(site.bid_words)) or {}
+            if c.get("found"):
+                href = c.get("href") or ""
+                bid = urljoin(self.page.url, href) if href and not href.startswith("#") else "click:" + url
+        return self.text(), bid
+
+    def open_form(self, bid_url, site=WORKANA):
+        if bid_url.startswith("click:"):
+            self.goto(bid_url[6:])
+            self._op("click", timeout=60, fn="clickBidControl", arg=list(site.bid_words))
+            pause(2, 4)
+        else:
+            self.goto(bid_url)
+        form = self._run("collectFields")
+        if not any(f["kind"] in ("textarea", "richtext") for f in form["fields"]):
+            raise RuntimeError("No proposal text box found on the bid page "
+                               "(project closed, no bids left, or Workana changed the page).")
+        return form
+
+    def fill(self, form, values):
+        kinds = {f["idx"]: f["kind"] for f in form["fields"]}
+        for item in values:
+            idx, value = item["idx"], str(item["value"])
+            kind = kinds.get(idx)
+            if kind in (None, "button"):
+                continue
+            try:
+                self._run("fill", {"idx": idx, "kind": kind, "value": value})
+            except (WindowClosed, BrowserAway):
+                raise
+            except Exception as e:
+                raise RuntimeError(f"Could not fill field {idx} ({kind}): {e}")
+            pause(0.4, 1.2)
+
+    def submit(self, form, submit_idx=None):
+        """Clicks the send button in your browser. Returns (ok, message). WindowClosed only when nothing was clicked
+        (so it's safe to try again)."""
+        buttons = [f for f in form["fields"] if f["kind"] == "button"]
+        target = next((b for b in buttons if b["idx"] == submit_idx), None)
+        if not target:
+            words = ["send", "enviar", "submit", "place bid", "postular", "publicar", "proposal", "propuesta",
+                     "proposta"]
+            target = next((b for b in reversed(buttons) if any(w in b["label"].lower() for w in words)), None)
+        if not target:
+            return False, "Could not identify the send button."
+        before = self.page.url
+        r = self._op("click", timeout=60, fn="clickIdx", arg=target["idx"]) or {}
+        if not r.get("clicked"):
+            raise WindowClosed("The send button wasn't on the page any more, so nothing was sent.")
+        if r.get("gone"):
+            return False, ("BidPilot's tab in your browser was closed right after it clicked Send, so it couldn't check "
+                           "that the proposal went out. Look at the project on Workana before sending it again.")
+        pause(2, 4)
+        try:
+            st = self._run("formState", before) or {}
+        except Exception:
+            return False, ("BidPilot couldn't check the page after it clicked Send. Look at the project on Workana "
+                           "before sending it again.")
