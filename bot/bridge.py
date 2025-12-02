@@ -348,3 +348,84 @@ class YourBrowser:
         except Exception:
             return False, ("BidPilot couldn't check the page after it clicked Send. Look at the project on Workana "
                            "before sending it again.")
+        if st.get("still"):
+            return False, "Form is still on screen after clicking send. " + (st.get("errors") or "No error message found.")
+        return True, f"Sent (now at {st.get('url') or self.page.url})"
+
+    def inbox_text(self, url):
+        self.goto(url)
+        return self.text(6000)
+
+    # ---------- client conversations ----------
+    def list_conversations(self, inbox_url, pattern):
+        self.goto(inbox_url)
+        return self._run("listConversations", pattern) or []
+
+    def read_thread(self, url, limit=9000):
+        self.goto(url)
+        t = self.text(200000)
+        slugs = []
+        for h in self._run("hrefs") or []:
+            m = JOB_RE.search(h or "")
+            if m and "/jobs" not in (h or "").split("?")[0] and m.group(1) not in slugs:
+                slugs.append(m.group(1))
+        return t[-limit:], slugs
+
+    def fill_message(self, text):
+        info = self._run("fillMessage", text) or {}
+        if not info.get("box"):
+            raise RuntimeError("No message box found in this conversation (Workana may have changed the page).")
+        pause(0.8, 2.0)
+        return info
+
+    def type_message(self, text, keys):
+        """Types the reply into the box a few characters at a time; BidPilot Connector keeps the pace. Returns the
+        box info, or None if it couldn't type it all (an older connector, or the page changed): then it's pasted."""
+        total = sum(w for _, w in keys) / 1000
+        try:
+            r = self._op("type", timeout=int(60 + total * 1.3), keys=keys) or {}
+        except BridgeError as e:
+            if e.code == "unknown":
+                log.info("BidPilot Connector %s can't type replies (1.2.0 can): reload it on chrome://extensions.",
+                         self.bridge.version or "?")
+                return None
+            raise
+        if not r.get("box"):
+            raise RuntimeError("No message box found in this conversation (Workana may have changed the page).")
+        if not r.get("typed") or not same_words(self._run("boxValue"), text):
+            return None
+        pause(0.6, 1.4)
+        return r
+
+    def send_message(self, text, send_with_enter=False, keys=None, expect=None):
+        """expect: the conversation's address when BidPilot read it. The message is only sent there."""
+        start = expect or self.page.url
+        if not same_page(self.page.url, start):
+            return False, CHANGED
+        info = self.type_message(text, keys) if keys else None
+        if info is None:
+            if keys and not same_page(self.page.url, start):
+                return False, CHANGED       # never put the message into another page
+            info = self.fill_message(text)
+        if not same_page(self.page.url, start):
+            return False, CHANGED           # ...nor send it there
+        before = self.page.url
+        if info.get("send"):
+            r = self._op("click", timeout=40, fn="clickSend") or {}
+        elif send_with_enter:
+            r = self._op("click", timeout=40, fn="pressEnter") or {}
+        else:
+            return False, ("Couldn't find the Send button. If Enter sends messages on Workana, turn on "
+                           "“Press Enter to send” in Settings, Replies to clients.")
+        if not r.get("clicked"):
+            return False, "Couldn't click Send in the conversation (the page changed). Check the conversation."
+        if r.get("gone"):
+            return False, "BidPilot's tab in your browser was closed right after it clicked Send. Check the conversation."
+        pause(2, 3.5)
+        snippet = re.sub(r"\s+", " ", text)[:40].lower()
+        page_text = re.sub(r"\s+", " ", self.text(200000)).lower()
+        v = self._run("boxValue")
+        cleared = v is None or not str(v).strip()
+        if cleared or snippet in page_text or self.page.url != before:
+            return True, "Sent"
+        return False, "The message is still in the box after clicking Send; Workana may have refused it."
