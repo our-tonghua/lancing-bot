@@ -1,0 +1,22 @@
+# Optional. The normal way to run BidPilot is on your own computer: python -m bot ui
+# Docker is only for leaving it running on an always-on machine. See README, "Running in Docker (optional)".
+#
+#   docker compose up -d --build      then open http://127.0.0.1:8787
+services:
+  bidpilot:
+    build: .
+    image: bidpilot:local
+    restart: unless-stopped
+    init: true
+    shm_size: "1gb"                   # Chromium needs more shared memory than Docker's default
+    ports:
+      - "127.0.0.1:8787:8787"         # only this machine can open the interface; keep the 127.0.0.1
+    environment:
+      TZ: ${TZ:-UTC}                  # your time zone (e.g. Europe/Berlin): active hours, morning summary
+      # BIDPILOT_PUBLIC_PORT: "9000"  # only if you publish another port, e.g. "127.0.0.1:9000:8787"
+    volumes:
+      - ./data:/data                  # settings, encrypted vault and login, history
+      - bidpilot-device:/device       # this container's "trusted device" mark, kept apart from ./data
+
+volumes:
+  bidpilot-device:
