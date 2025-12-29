@@ -1,0 +1,15 @@
+# Never copy secrets, logins or history into the image.
+.git
+.venv
+__pycache__
+*.pyc
+data
+docs
+screenshots
+.browser-profile
+vault.json
+session.enc
+config.yaml
+data.sqlite3*
+*.tmp
+.env
