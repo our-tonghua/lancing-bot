@@ -1,0 +1,60 @@
+# Freelancer profile
+
+Claude reads this file before scoring a project or writing a proposal.
+It will only claim experience that is written here, so be complete and specific.
+
+## About me
+Full-stack software engineer with 10+ years of experience building web platforms,
+backend services and LLM-powered features.
+
+## Core skills
+- Backend: Node.js, TypeScript, JavaScript (ESNext), Python, Go, PHP (Laravel), REST APIs, GraphQL, gRPC, Puppeteer
+- Frontend: React, Next.js, Vue, Nuxt.js, React Native, Redux, MobX, Tailwind CSS, Styled Components, Emotion, SCSS, Webpack, Vite, Rollup, Design Systems, monorepos
+- AI / LLMs: Azure OpenAI, OpenAI and Anthropic APIs, RAG, agents, prompt engineering (4+ years)
+- Cloud / DevOps: AWS (CodePipeline), Digital Ocean, CI/CD, Auth0, Trunk-Based Development
+- Databases: PostgreSQL, MySQL, MongoDB
+- AI-assisted engineering: Claude, Cursor, Codex
+- Automation / testing: n8n, Airtop, NLP, Jest, React Testing Library, end-to-end testing, Scrum/Agile
+
+## Experience
+- Full Stack Developer, Axcient (Jun 2022 – Nov 2025): <!-- what you built, impact -->
+- Software Engineer, Cedacri International (2018 – 2022): <!-- ... -->
+- Software Engineer, Esempla Systems (2014 – 2017): <!-- ... -->
+- Senior Software Engineer, avanzzada (07/2024 – Present): built production TypeScript/Node.js services and React interfaces for internal AI and automation tools. Designed REST APIs connecting n8n, Claude, GPT API and Airtop (OAuth, rate limits, retries with backoff, webhooks). Shipped an LLM chat-history summarization feature that cuts support agents' time-to-response, and an NLP emotion-detection ticket reprioritization pipeline. Built React dashboards for workflow and support metrics, PostgreSQL schemas and migrations, and prompt-engineering guardrails (structured outputs, validation, fallbacks).
+- Full Stack Engineer, Uber (08/2023 – 07/2024): contributed to migrating backend services from GraphQL to gRPC in a Go codebase; refactored Go services for the new contracts; refactored React/TypeScript front-end flows, introducing Context API to remove prop drilling; shipped the migration incrementally.
+- Full Stack Engineer, IQVIA (11/2022 – 07/2023): built a multi-tenant, white-label healthcare platform from a single codebase; React/TypeScript data-heavy interfaces; Laravel (PHP) REST APIs with authentication and authorization; Form.io schema-driven forms; relational schemas and theming/configuration patterns for fast client onboarding.
+- Senior Front-end Developer, Livelo Brasil (10/2021 – 11/2022): led a React Design System library in a monorepo, improving accessibility, with unit tests, changelogs and migration guides; mentored junior and mid-level developers.
+- Tech Lead, avanzzada (01/2021 – 10/2021): led a global team on a crypto asset-management platform; migrated an Angular app to React with a Next.js architecture; set up CI/CD and testing framework; defined coding and testing standards.
+- Senior Front-end Engineer, Evenyx (01/2019 – 12/2020): designed a new Next.js and Tailwind CSS front-end architecture for an event-ticketing SaaS; set up the company's first CI/CD on AWS CodePipeline; integrated Auth0; raised the quality score from 85% to 97.65% and customer satisfaction from 3.1 to 4.2.
+- Senior Software Engineer, Agência Resulttado (10/2018 – 01/2019): developed and scaled a B2B lead and sales-tracking SaaS; migrated legacy third-party code; built an in-house OpenID Connect provider in Node.js as a cost-effective alternative to Okta/Auth0/Cognito.
+- Software Engineer, FAINTVISA (01/2017 – 10/2018): designed a multi-tenant solution for thousands of clients; built a Node.js and GraphQL service for federated API access; introduced an immutable data-flow architecture for a large React/Node codebase; adopted Trunk-Based Development.
+- BCompSc, Alecu Russo State University, Bălți, Moldova
+- B.Tech, Systems Analysis and Development, UNINASSAU (2023 – 2025)
+- Bachelor's coursework, Economics, Estácio (2020 – 2021)
+
+## Portfolio / proof (links the bot may include)
+- Multi-tenant white-label healthcare platform (IQVIA): React, TypeScript, Laravel, Form.io; one rebrandable codebase for many clients.
+- React Design System library (Livelo Brasil): monorepo, accessible reusable components used across company products.
+- GraphQL to gRPC migration (Uber): Go services and React/TypeScript flows migrated incrementally.
+- LLM support tools (avanzzada): chat summarization and NLP ticket reprioritization with Node.js, Claude/GPT API, n8n, PostgreSQL.
+- <!-- GitHub, live demos, case studies -->
+
+## Languages I can work in
+English (native or bilingual), <!-- Spanish? Portuguese? Russian? Romanian? -->
+
+## Pricing rules
+- Hourly rate: <!-- e.g. USD 35/h -->
+- Fixed price: estimate hours x rate, stay inside the client's budget range;
+  if the budget is far too low for the scope, bid at the top of their range and say
+  what can be delivered for it.
+- Minimum project: <!-- e.g. USD 100 -->
+
+## Availability
+<!-- e.g. 30 h/week, overlaps 9:00-18:00 GMT-3 -->
+
+## Projects I do NOT want
+<!-- e.g. WordPress themes, design-only work, crypto trading bots, unpaid tests -->
+
+## Proposal style
+- Short and specific: show I understood their problem, how I'd do it, a relevant past project.
+- End with one concrete question about the project.
