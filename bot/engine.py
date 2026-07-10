@@ -2591,3 +2591,4 @@ class RingLog(logging.Handler):
             self.lines.append(self.format(record))
         except Exception:
             pass
+
