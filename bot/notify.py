@@ -71,3 +71,4 @@ class Telegram:
                               json={"callback_query_id": callback_id, "text": text}, timeout=15)
             except Exception:
                 pass
+
