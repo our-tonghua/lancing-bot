@@ -147,3 +147,4 @@ def winning_examples(store, category=None, language=None, limit=2, max_chars=140
         scored.append((score, r["id"], text[:max_chars]))
     scored.sort(key=lambda x: (-x[0], -x[1]))
     return [t for _, _, t in scored[:limit]]
+
