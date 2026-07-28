@@ -468,3 +468,4 @@ def migrate_old_profile(channel=None):
     shutil.rmtree(old, ignore_errors=True)
     print("Old folder deleted.")
     return state if state and state.get("cookies") else None
+
