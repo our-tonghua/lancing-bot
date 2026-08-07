@@ -482,3 +482,4 @@ class FeedService:
         except Exception:
             pass
         self.loop.call_soon_threadsafe(self.loop.stop)
+
