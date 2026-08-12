@@ -48,3 +48,4 @@ def check(signals):
         if m:
             return "warning", f"a warning: “{text[:160]}”"
     return None
+
