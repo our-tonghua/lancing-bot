@@ -461,3 +461,4 @@ class Store:
 
     def kv_set(self, k, v):
         self._q("INSERT OR REPLACE INTO kv (k,v) VALUES (?,?)", (k, str(v)), commit=True)
+
