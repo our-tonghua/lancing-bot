@@ -102,3 +102,4 @@ GUIDE = """Scam check. Common scams on freelance sites, in projects and in clien
 - low: minor oddities only.
 - none: a normal project or message.
 Building something that USES WhatsApp, Telegram, crypto or payments is normal work, not a scam sign."""
+
