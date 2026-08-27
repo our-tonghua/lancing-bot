@@ -254,3 +254,4 @@ class Config:
 def load_raw(path):
     p = resolve_path(path)
     return merge(DEFAULTS, migrate(yaml.safe_load(p.read_text(encoding="utf-8")) or {})) if p.exists() else copy.deepcopy(DEFAULTS)
+
