@@ -58,3 +58,4 @@ def style_block(ws):
     out += ["If the client asks for a particular length, tone or format, the client's request comes first.",
             "</writing_style>"]
     return "\n".join(out)
+
