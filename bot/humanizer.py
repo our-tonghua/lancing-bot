@@ -279,3 +279,4 @@ class Humanizer:
             return True, self._call(sample), round(time.time() - t0, 1)
         except Exception as e:
             return False, str(e), round(time.time() - t0, 1)
+
