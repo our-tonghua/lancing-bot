@@ -65,3 +65,4 @@ def same_page(a, b):
 def same_words(typed, text):
     """The box holds the message (line breaks and spaces aside, which a page may change)."""
     return " ".join(str(typed or "").split()) == " ".join(str(text or "").split())
+
