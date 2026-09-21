@@ -141,3 +141,4 @@ def docx_text(data, name="the file"):
         raise ResumeError(f"{name} isn't a valid Word file (.docx).")
     block(body)
     return "\n".join(lines), links
+
