@@ -429,3 +429,4 @@ class YourBrowser:
         if cleared or snippet in page_text or self.page.url != before:
             return True, "Sent"
         return False, "The message is still in the box after clicking Send; Workana may have refused it."
+
