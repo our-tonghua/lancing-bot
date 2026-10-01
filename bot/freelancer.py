@@ -238,3 +238,4 @@ def usd(amount, p):
 
 def since_timestamp(minutes):
     return int(time.time() - 60 * minutes)
+
