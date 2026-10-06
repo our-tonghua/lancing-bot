@@ -1707,3 +1707,4 @@ def serve(cfg_path="config.yaml", port=None, ring=None, open_browser=True):
     finally:
         app.shutdown()
         server.server_close()
+
