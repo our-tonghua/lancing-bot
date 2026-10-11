@@ -79,3 +79,4 @@ class MailWatch:
         except Exception as e:
             log.warning("Email check failed: %s", e)
         return out
+
