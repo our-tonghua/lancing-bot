@@ -73,3 +73,4 @@ def path_matches(site, href, base):
         return None
     from urllib.parse import urljoin
     return site.slug_prefix + m.group(1), urljoin(base, p.path)
+
