@@ -9,3 +9,4 @@ def page_fn(name):
     """A function for page.evaluate that runs BidPilotPage.<name>(arg); the helpers stay local to it, so nothing
     is added to the page."""
     return f"(arg) => {{\n{PAGE_JS}\nreturn BidPilotPage.{name}(arg);\n}}"
+
