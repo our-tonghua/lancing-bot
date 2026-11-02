@@ -324,3 +324,4 @@ class Vault:
     @staticmethod
     def clear_session():
         SESSION_PATH.unlink(missing_ok=True)
+
