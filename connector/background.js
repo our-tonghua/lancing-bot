@@ -269,3 +269,4 @@ async function inPage(tabId, fn, arg) {
   if (r.e) throw fail("page", r.e);
   return r.v === undefined ? null : r.v;
 }
+
