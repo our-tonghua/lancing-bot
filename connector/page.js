@@ -311,3 +311,4 @@ var BidPilotPage = (function () {
           messageBox, profileLinks, outsideLinks, fill, clickIdx, formState, fillMessage, clickSend, pressEnter,
           boxValue, quiet, typeStart, typeMore};
 })();
+
