@@ -33,3 +33,4 @@ EXPOSE 8787
 VOLUME ["/data", "/device"]
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["python", "-m", "bot", "ui", "--config", "/data/config.yaml", "--no-browser"]
+
